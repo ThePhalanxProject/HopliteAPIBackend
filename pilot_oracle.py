@@ -15,7 +15,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from agent import AgentError, PILOT_LANGUAGE_POLICY_VERSION, call_hoplite_agent
-from pilot_amazon import AMAZON_MARKETPLACES, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
+from pilot_amazon import AMAZON_MARKETPLACES, amazon_domain, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
 
 logger = logging.getLogger(__name__)
 
@@ -382,6 +382,24 @@ def outlet_homepage(retailer, country, links):
     return None
 
 
+def offer_outlet_key(offer, country):
+    """Group aliases of an outlet so label variations cannot bypass its cap."""
+    retailer = offer.get("retailer")
+    links = (offer.get("outlet_url"), offer.get("url"))
+    if amazon_retailer(retailer, country) or any(amazon_domain(link) for link in links):
+        return "amazon"
+    homepage = offer.get("outlet_url") or outlet_homepage(retailer, country, links)
+    if homepage:
+        host = (urlsplit(homepage).hostname or "").casefold().removeprefix("www.")
+        return "site:" + host
+    seller = " ".join(brand_words(retailer or ""))
+    for chain in RETAIL_CHAINS.get(country, ()):
+        name = " ".join(brand_words(chain))
+        if seller == name or seller.startswith(name + " "):
+            return "chain:" + name
+    return "seller:" + seller
+
+
 def find_official_outlet(retailer, country, language, location):
     """Search for a missing homepage and let Kimi select a returned source."""
     if not retailer:
@@ -549,8 +567,21 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
             offer["price_per_wash"],
         )
     ranked = sorted((o for o in offers if o["currency"] == currency), key=rank)
-    offers = ranked[:5]
-    best_amazon = next((offer for offer in ranked if amazon_retailer(offer["retailer"], country)), None)
+    # Keep the existing ranking, but cap each outlet before taking five offers.
+    # Amazon has a stricter cap of one, including marketplace/name aliases.
+    offers = []
+    outlet_counts = {}
+    best_amazon = None
+    for offer in ranked:
+        outlet = offer_outlet_key(offer, country)
+        if outlet == "amazon" and best_amazon is None:
+            best_amazon = offer
+        limit = 1 if outlet == "amazon" else 2
+        if outlet_counts.get(outlet, 0) >= limit:
+            continue
+        outlet_counts[outlet] = outlet_counts.get(outlet, 0) + 1
+        offers.append(offer)
+    offers = offers[:5]
     if best_amazon is not None and best_amazon not in offers:
         offers = sorted([*offers[:4], best_amazon], key=rank)
     for offer in offers:

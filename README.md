@@ -405,8 +405,14 @@ localized Amazon-targeted Shopping query instead.
 
 Amazon joins the major-retailer priority group. When a qualifying Amazon offer
 exists in the comparison currency, the best such offer is included among the
-five recommendations, alongside up to four other ranked offers. Offers still
-require the same brand, an explicit wash count, a positive listed consumer price,
+five recommendations, alongside up to four other ranked offers. Amazon is limited
+to one result, and every other outlet to two results. Outlet aliases sharing a
+known official homepage are grouped together. Selection keeps the existing
+major-retailer and price-per-use ranking, skipping an outlet once its cap is
+reached and continuing to other eligible outlets. If fewer than five offers
+remain, fewer are returned; limits are never relaxed to fill the list. These
+rules apply before Kimi receives the offers and to staged search results.
+Offers still require the same brand, an explicit wash count, a positive listed consumer price,
 and compatible geographic evidence. B2B, Amazon Business, ex-VAT, multipack,
 used and explicitly conflicting-location offers are excluded. The same Amazon
 ASIN found in both sources is deduplicated. Known local Amazon marketplaces
