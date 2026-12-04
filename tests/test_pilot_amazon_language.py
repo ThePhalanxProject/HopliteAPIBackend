@@ -17,6 +17,11 @@ def offer(source="Carrefour", price=10, link="https://www.carrefour.fr/item"):
 
 
 class AmazonSearchTests(unittest.TestCase):
+    def setUp(self):
+        discovery = patch('pilot_retailers.call_hoplite_agent', return_value=None)
+        discovery.start()
+        self.addCleanup(discovery.stop)
+
     def search(self, general, amazon, **kwargs):
         with patch.dict(os.environ, {"SERPAPI_API_KEY":"test-key"}), \
                 patch("pilot_oracle.shopping_results", return_value=general), \

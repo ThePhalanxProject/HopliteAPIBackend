@@ -10,6 +10,11 @@ from test_retailer_diversity import offer
 
 
 class MajorRetailerCoverageTests(unittest.TestCase):
+    def setUp(self):
+        discovery = patch('pilot_retailers.call_hoplite_agent', return_value=None)
+        discovery.start()
+        self.addCleanup(discovery.stop)
+
     def test_country_selects_target_queries_with_app_brand_language_and_location(self):
         for country, city in (('fr', 'Amiens'), ('us', 'Boston'), ('ae', 'Dubai'), ('sa', 'Riyadh')):
             for language, words in (('en', 'liquid detergent'), ('fr', 'lessive liquide')):

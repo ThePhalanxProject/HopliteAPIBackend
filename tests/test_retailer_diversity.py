@@ -15,6 +15,11 @@ def offer(outlet, price, key, *, domain=None):
 
 
 class RetailerDiversityTests(unittest.TestCase):
+    def setUp(self):
+        discovery = patch('pilot_retailers.call_hoplite_agent', return_value=None)
+        discovery.start()
+        self.addCleanup(discovery.stop)
+
     def search(self, general, amazon=()):
         with patch.dict(os.environ, {'SERPAPI_API_KEY': 'test-key'}), \
              patch('pilot_oracle.shopping_results', return_value=general), \

@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from agent import AgentError, PILOT_LANGUAGE_POLICY_VERSION, call_hoplite_agent
+from pilot_retailers import discover_retailers
 from pilot_amazon import AMAZON_MARKETPLACES, detergent_query, amazon_domain, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
 
 logger = logging.getLogger(__name__)
@@ -314,8 +315,13 @@ RETAIL_CHAINS = {
 }
 
 
-def retail_chain_name(retailer: str | None, country: str):
+def retail_chain_name(retailer: str | None, country: str, retailers=None):
     seller = " ".join(brand_words(retailer or ""))
+    for target in retailers or ():
+        for alias in (target["name"], *target.get("aliases", [])):
+            name = " ".join(brand_words(alias))
+            if seller == name or seller.startswith(name + " "):
+                return retail_chain_name(target["name"], country) or target["name"]
     for chain in RETAIL_CHAINS.get(country, ()):
         name = " ".join(brand_words(chain))
         if seller == name or seller.startswith(name + " "):
@@ -330,8 +336,8 @@ def retail_chain_name(retailer: str | None, country: str):
     return None
 
 
-def major_retailer(retailer: str | None, country: str) -> bool:
-    return amazon_retailer(retailer, country) or retail_chain_name(retailer, country) is not None
+def major_retailer(retailer: str | None, country: str, retailers=None) -> bool:
+    return amazon_retailer(retailer, country) or retail_chain_name(retailer, country, retailers) is not None
 
 
 def shopping_query(brand: str, language: str, country: str) -> str:
@@ -383,13 +389,13 @@ def outlet_homepage(retailer, country, links):
     return None
 
 
-def offer_outlet_key(offer, country):
+def offer_outlet_key(offer, country, retailers=None):
     """Group aliases of an outlet so label variations cannot bypass its cap."""
     retailer = offer.get("retailer")
     links = (offer.get("outlet_url"), offer.get("url"))
     if amazon_retailer(retailer, country) or any(amazon_domain(link) for link in links):
         return "amazon"
-    chain = retail_chain_name(retailer, country)
+    chain = retail_chain_name(retailer, country, retailers)
     if chain:
         return "chain:" + " ".join(brand_words(chain))
     homepage = offer.get("outlet_url") or outlet_homepage(retailer, country, links)
@@ -481,12 +487,17 @@ def resolve_outlet_sites(offers, country, language, location):
     ]
 
 
-def combined_shopping_results(brand, language, location, country, key, *, refresh=False, postal_code=None):
-    """Search generally, Amazon and each local major retailer concurrently."""
+def combined_shopping_results(brand, language, location, country, key, *, refresh=False, postal_code=None, retailers=None):
+    """After Kimi discovery, search generally, Amazon and its retailer targets."""
     rows, errors = [], []
-    chains = RETAIL_CHAINS.get(country, ())
+    if retailers is None:
+        retailers = discover_retailers(
+            location, country, language, postal_code=postal_code,
+            fallback=RETAIL_CHAINS.get(country, ()),
+        )["retailers"]
+    chains = [target["name"] for target in retailers]
     query = shopping_query(brand, language, country)
-    with ThreadPoolExecutor(max_workers=min(8, len(chains) + 2)) as executor:
+    with ThreadPoolExecutor(max_workers=min(10, len(chains) + 2)) as executor:
         searches = [
             ("shopping", executor.submit(
                 shopping_results, query, location, country, language, key, refresh=refresh,
@@ -517,8 +528,14 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     key = getenv("SERPAPI_API_KEY")
     if not key:
         raise HTTPException(503, "Shopping search is not configured")
+    discovery = discover_retailers(
+        location, country, language, postal_code=postal_code,
+        fallback=RETAIL_CHAINS.get(country, ()),
+    )
+    retailers = discovery["retailers"]
     rows = combined_shopping_results(
-        brand, language, location, country, key, refresh=refresh, postal_code=postal_code
+        brand, language, location, country, key, refresh=refresh, postal_code=postal_code,
+        retailers=retailers,
     )
     requested_brand = brand_words(brand)
     evidence = location_evidence(location, country, postal_code)
@@ -568,7 +585,7 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     currency = max((o["currency"] for o in offers), key=lambda c: sum(o["currency"] == c for o in offers), default=None)
     def rank(offer):
         return (
-            not major_retailer(offer["retailer"], country),
+            not major_retailer(offer["retailer"], country, retailers),
             offer["price_per_wash"] / (1 + Decimal(str(min(
                 (preferences or {}).get(" ".join(brand_words(offer["retailer"] or "")), 0) * 0.05, 0.15
             )))),
@@ -580,9 +597,9 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     offers = []
     outlet_counts = {}
     for offer in ranked:
-        outlet = offer_outlet_key(offer, country)
+        outlet = offer_outlet_key(offer, country, retailers)
         if outlet_counts.get(outlet) or not (
-            outlet == "amazon" or major_retailer(offer["retailer"], country)
+            outlet == "amazon" or major_retailer(offer["retailer"], country, retailers)
         ):
             continue
         offers.append(offer)
@@ -592,7 +609,7 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     for offer in ranked:
         if offer in offers:
             continue
-        outlet = offer_outlet_key(offer, country)
+        outlet = offer_outlet_key(offer, country, retailers)
         limit = 1 if outlet == "amazon" else 2
         if outlet_counts.get(outlet, 0) >= limit:
             continue
@@ -604,7 +621,8 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     for offer in offers:
         offer["price_per_wash"] = float(round(offer["price_per_wash"], 4))
         offer["preference_score"] = (preferences or {}).get(" ".join(brand_words(offer["retailer"] or "")), 0)
-    result = {"location": location, "reference_brand": brand, "reference_volume_l": 1.5, "country": country, "language": language, "offers": offers}
+    result = {"location": location, "reference_brand": brand, "reference_volume_l": 1.5, "country": country, "language": language, "offers": offers,
+              "retailer_discovery": discovery}
     return result
 
 

@@ -395,16 +395,33 @@ ORDER BY r.reset_number;
 
 ### Amazon lookup and Oracle language
 
-Every new price search and explicit price refresh runs the general Shopping
-lookup, a dedicated Amazon lookup, and one targeted Shopping query for every
-major retailer configured in `RETAIL_CHAINS` for the supplied country. The same
-app-supplied city, country and language apply to every Shopping lookup. For
-France this targets E.Leclerc, Carrefour, Intermarché, Auchan, Super U and Lidl.
-Lookups run concurrently with at most eight workers and an eight-second timeout
-per provider request. Each configured retailer adds a SerpApi lookup, so France
-now attempts eight lookups instead of two. A failed source does not discard
-successful results from the others; the whole search fails only if all sources
-fail. Individual source failures are logged with the retailer name and country.
+Every new price search and explicit price refresh first calls Kimi with Primio's
+city, country, optional postcode, saved language and the detergent category.
+Kimi identifies up to eight major consumer retailers for that area, including
+regional chains, and their seller-name aliases. This is a retailer discovery
+step based on Kimi's geographic retail knowledge, not proof of current store
+inventory or delivery availability. Names and aliases are validated, duplicates
+merged and Amazon excluded because it has a dedicated search. Kimi does not
+supply offer prices or trusted outlet URLs in this step.
+
+The returned list drives targeted Shopping queries AND major-retailer ranking.
+The backend then runs the general Shopping lookup, the dedicated Amazon lookup
+and one query per discovered retailer concurrently (at most ten workers, with
+an eight-second timeout per provider request). The same app-supplied city,
+country and saved language apply to each Shopping lookup. Discovery has a
+30-second read timeout. If Kimi is unavailable or returns no usable retailers,
+the previous configured country list is used as a fallback. A successful Kimi
+list replaces the fixed targets; configured chains remain recognized when
+found in other results. No additional Primio request fields are required.
+
+Each discovered retailer adds a provider lookup (up to ten total including
+Amazon and the general search), plus the initial Kimi call. Failed sources do
+not discard successful ones; the whole product search fails only when every
+source fails. Source failures are logged with the target name and country.
+Saved search results include `retailer_discovery` with its `source` (`kimi` or
+`fallback`), location and chosen retailer targets/aliases, for tracing in
+`pilot_price_searches.result`. Primio should continue displaying only the Oracle
+message. Existing saved results are unchanged; refresh prices to run discovery.
 
 Search text starts with Primio's brand followed by `liquid detergent` in English
 or `lessive liquide` in French, according to the saved account language. General
@@ -416,7 +433,7 @@ and Egypt use the supplied city. Unsupported direct markets use an Amazon-target
 Shopping query instead. All lookups use the existing SERPAPI_API_KEY.
 
 Selection first includes the best eligible offer from each discovered local
-major retailer and Amazon, ordered by the existing price-per-use/preference
+major retailer (including Kimi-discovered chains) and Amazon, ordered by the existing price-per-use/preference
 ranking. It then appends up to five additional ranked offers. The list may exceed
 five results so an available chain is not displaced by another retailer's second
 offer. Amazon remains capped at one offer and each other outlet at two, with
@@ -429,7 +446,7 @@ B2B, Amazon Business, ex-VAT, multipack, used and explicitly conflicting-locatio
 offers are excluded. Results found in multiple searches are deduplicated by
 product URL/Amazon ASIN. Targeted results retain the provider's actual seller;
 they are never relabeled as the retailer named in the query. Official outlet
-homepages are resolved before Kimi summarizes the selected offers. A seller
+homepages are resolved before a final Kimi call summarizes the selected offers. A seller
 without a resolvable official URL is omitted, following the existing link rule.
 The selection policy applies to synchronous and progressive search results.
 
