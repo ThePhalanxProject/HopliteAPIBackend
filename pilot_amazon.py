@@ -2,6 +2,7 @@
 import re
 from urllib.parse import urlsplit
 
+import pycountry
 import requests
 from fastapi import HTTPException
 
@@ -68,6 +69,11 @@ def offer_identity(link):
     return link
 
 
+def country_location(country):
+    record = pycountry.countries.get(alpha_2=country.upper())
+    return record.name if record is not None else country.upper()
+
+
 def detergent_query(brand, language):
     category = "lessive liquide" if language == "fr" else "liquid detergent"
     return f"{brand} {category}"
@@ -80,14 +86,10 @@ def amazon_results(brand, language, location, country, key, *, refresh=False, po
     if direct:
         params = {"engine": "amazon", "amazon_domain": domain,
                   "k": query, "shipping_location": country.upper(), "api_key": key}
-        if domain in {"amazon.ae", "amazon.sa", "amazon.eg"}:
-            params["delivery_city"] = location.split(",")[0].strip()
-        elif postal_code:
-            params["delivery_zip"] = postal_code
     else:
         target = f"site:{domain}" if domain else "Amazon"
         params = {"engine": "google_shopping", "q": f"{query} {target}",
-                  "location": location, "gl": country, "hl": language, "api_key": key}
+                  "location": country_location(country), "gl": country, "hl": language, "api_key": key}
     if refresh:
         params["no_cache"] = "true"
     try:

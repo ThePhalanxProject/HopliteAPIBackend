@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 
 import logging
 import re
@@ -15,8 +16,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from agent import AgentError, PILOT_LANGUAGE_POLICY_VERSION, call_hoplite_agent
-from pilot_retailers import discover_retailers
-from pilot_amazon import AMAZON_MARKETPLACES, detergent_query, amazon_domain, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
+from pilot_amazon import AMAZON_MARKETPLACES, country_location, detergent_query, amazon_domain, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +31,7 @@ class OracleMessage(BaseModel):
 
 class PriceSearch(BaseModel):
     brand: str = Field(min_length=2, max_length=100, pattern=r"\S")
-    city: str = Field(min_length=2, max_length=100)
+    city: str | None = Field(default=None, min_length=2, max_length=100)
     country: str = Field(pattern=r"^[a-z]{2}$")
     postal_code: str | None = Field(default=None, max_length=16, pattern=r"^[A-Za-z0-9][A-Za-z0-9 -]*$")
     language: str | None = Field(default=None, pattern=r"^(en|fr)$")
@@ -132,7 +132,7 @@ MULTIPACK = re.compile(r"\b(?:lot de|pack of|multipack|[2-9]\s*[x×])\b", re.IGN
 
 def shopping_results(query, location, country, language, key, *, refresh=False):
     params = {
-        "engine": "google_shopping", "q": query, "location": location,
+        "engine": "google_shopping", "q": query, "location": country_location(country),
         "gl": country, "hl": language, "api_key": key,
     }
     if refresh:
@@ -244,6 +244,58 @@ DESTINATION_SUFFIX = re.compile(
 )
 
 
+
+COUNTRY_ALIASES = {
+    "fr": {"France métropolitaine", "mainland France"},
+    "gb": {"UK", "Great Britain", "Royaume-Uni"},
+    "us": {"États-Unis"}, "de": {"Allemagne"}, "es": {"Espagne"},
+    "it": {"Italie"}, "be": {"Belgique"}, "ch": {"Suisse"},
+    "ae": {"UAE", "Émirats arabes unis"},
+    "sa": {"KSA", "Arabie saoudite"},
+}
+
+
+def country_names(record):
+    return {getattr(record, field) for field in ("name", "official_name", "common_name")
+            if getattr(record, field, None)} | COUNTRY_ALIASES.get(record.alpha_2.lower(), set())
+
+
+@lru_cache(maxsize=256)
+def country_destination_patterns(country):
+    local, foreign = set(), set()
+    for record in pycountry.countries:
+        names = {" ".join(brand_words(name)) for name in country_names(record)}
+        (local if record.alpha_2.lower() == country else foreign).update(names)
+    def pattern(names):
+        return re.compile(r"\b(?:" + "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True)) + r")\b")
+    return pattern(local or {country}), pattern(foreign - local)
+
+
+def conflicts_with_country(row, country):
+    """Reject explicit foreign-country destinations; city/postcode claims do not narrow search."""
+    local, foreign = country_destination_patterns(country)
+    for field in ("delivery", "shipping", "details_and_offers", "extensions"):
+        values = row.get(field)
+        values = [values] if isinstance(values, str) else values
+        if not isinstance(values, list):
+            continue
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            match = FULFILLMENT_DESTINATION.fullmatch(" ".join(brand_words(value)))
+            if match is None:
+                continue
+            destination = DESTINATION_SUFFIX.sub("", match["destination"])
+            if local.search(destination):
+                continue
+            # Country codes qualify when they are the complete destination.
+            record = (pycountry.countries.get(alpha_2=destination.upper()) if len(destination) == 2
+                      else pycountry.countries.get(alpha_3=destination.upper()) if len(destination) == 3 else None)
+            if foreign.search(destination) or (record is not None and record.alpha_2.lower() != country):
+                return True
+    return False
+
+
 def location_evidence(city: str, country: str, postal_code: str | None) -> re.Pattern:
     country_record = pycountry.countries.get(alpha_2=country.upper())
     country_names = {country}
@@ -315,13 +367,8 @@ RETAIL_CHAINS = {
 }
 
 
-def retail_chain_name(retailer: str | None, country: str, retailers=None):
+def retail_chain_name(retailer: str | None, country: str):
     seller = " ".join(brand_words(retailer or ""))
-    for target in retailers or ():
-        for alias in (target["name"], *target.get("aliases", [])):
-            name = " ".join(brand_words(alias))
-            if seller == name or seller.startswith(name + " "):
-                return retail_chain_name(target["name"], country) or target["name"]
     for chain in RETAIL_CHAINS.get(country, ()):
         name = " ".join(brand_words(chain))
         if seller == name or seller.startswith(name + " "):
@@ -336,8 +383,8 @@ def retail_chain_name(retailer: str | None, country: str, retailers=None):
     return None
 
 
-def major_retailer(retailer: str | None, country: str, retailers=None) -> bool:
-    return amazon_retailer(retailer, country) or retail_chain_name(retailer, country, retailers) is not None
+def major_retailer(retailer: str | None, country: str) -> bool:
+    return amazon_retailer(retailer, country) or retail_chain_name(retailer, country) is not None
 
 
 def shopping_query(brand: str, language: str, country: str) -> str:
@@ -389,13 +436,13 @@ def outlet_homepage(retailer, country, links):
     return None
 
 
-def offer_outlet_key(offer, country, retailers=None):
+def offer_outlet_key(offer, country):
     """Group aliases of an outlet so label variations cannot bypass its cap."""
     retailer = offer.get("retailer")
     links = (offer.get("outlet_url"), offer.get("url"))
     if amazon_retailer(retailer, country) or any(amazon_domain(link) for link in links):
         return "amazon"
-    chain = retail_chain_name(retailer, country, retailers)
+    chain = retail_chain_name(retailer, country)
     if chain:
         return "chain:" + " ".join(brand_words(chain))
     homepage = offer.get("outlet_url") or outlet_homepage(retailer, country, links)
@@ -409,6 +456,7 @@ def find_official_outlet(retailer, country, language, location):
     """Search for a missing homepage and let Kimi select a returned source."""
     if not retailer:
         return None
+    location = country_location(country)
     key = getenv("SERPAPI_API_KEY")
     if not key:
         return None
@@ -419,7 +467,7 @@ def find_official_outlet(retailer, country, language, location):
             "https://serpapi.com/search.json",
             params={
                 "engine": "google", "q": f"{retailer} {country_name} official online store",
-                "gl": country, "hl": language, "location": location, "api_key": key,
+                "gl": country, "hl": language, "location": country_location(country), "api_key": key,
             },
             timeout=8,
         )
@@ -455,7 +503,7 @@ def find_official_outlet(retailer, country, language, location):
             return None
         answer = call_hoplite_agent({
             "task": "outlet_homepage_lookup", "retailer": retailer,
-            "country": country_name, "city": location, "candidates": candidates,
+            "country": country_name, "location": location, "candidates": candidates,
         }, pilot_mode=True)
         selected = answer.get("message") if isinstance(answer, dict) else None
         return next((candidate["homepage"] for candidate in candidates
@@ -487,24 +535,20 @@ def resolve_outlet_sites(offers, country, language, location):
     ]
 
 
-def combined_shopping_results(brand, language, location, country, key, *, refresh=False, postal_code=None, retailers=None):
-    """After Kimi discovery, search generally, Amazon and its retailer targets."""
+def combined_shopping_results(brand, language, location, country, key, *, refresh=False, postal_code=None):
+    """Search generally, Amazon and each local major retailer concurrently."""
+    location = country_location(country)
     rows, errors = [], []
-    if retailers is None:
-        retailers = discover_retailers(
-            location, country, language, postal_code=postal_code,
-            fallback=RETAIL_CHAINS.get(country, ()),
-        )["retailers"]
-    chains = [target["name"] for target in retailers]
+    chains = RETAIL_CHAINS.get(country, ())
     query = shopping_query(brand, language, country)
-    with ThreadPoolExecutor(max_workers=min(10, len(chains) + 2)) as executor:
+    with ThreadPoolExecutor(max_workers=min(8, len(chains) + 2)) as executor:
         searches = [
             ("shopping", executor.submit(
                 shopping_results, query, location, country, language, key, refresh=refresh,
             )),
             ("Amazon", executor.submit(
                 amazon_results, brand, language, location, country, key,
-                refresh=refresh, postal_code=postal_code,
+                refresh=refresh,
             )),
         ]
         searches.extend((chain, executor.submit(
@@ -528,17 +572,11 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     key = getenv("SERPAPI_API_KEY")
     if not key:
         raise HTTPException(503, "Shopping search is not configured")
-    discovery = discover_retailers(
-        location, country, language, postal_code=postal_code,
-        fallback=RETAIL_CHAINS.get(country, ()),
-    )
-    retailers = discovery["retailers"]
+    location = country_location(country)
     rows = combined_shopping_results(
-        brand, language, location, country, key, refresh=refresh, postal_code=postal_code,
-        retailers=retailers,
+        brand, language, location, country, key, refresh=refresh,
     )
     requested_brand = brand_words(brand)
-    evidence = location_evidence(location, country, postal_code)
 
     offers = []
     seen_links = set()
@@ -559,7 +597,7 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
             or not isinstance(title, str)
             or MULTIPACK.search(title)
             or not matches_brand(row, title, requested_brand)
-            or conflicts_with_location(row, evidence)
+            or conflicts_with_country(row, country)
             or amazon_country_conflict(row, country)
         ):
             continue
@@ -585,7 +623,7 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     currency = max((o["currency"] for o in offers), key=lambda c: sum(o["currency"] == c for o in offers), default=None)
     def rank(offer):
         return (
-            not major_retailer(offer["retailer"], country, retailers),
+            not major_retailer(offer["retailer"], country),
             offer["price_per_wash"] / (1 + Decimal(str(min(
                 (preferences or {}).get(" ".join(brand_words(offer["retailer"] or "")), 0) * 0.05, 0.15
             )))),
@@ -597,9 +635,9 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     offers = []
     outlet_counts = {}
     for offer in ranked:
-        outlet = offer_outlet_key(offer, country, retailers)
+        outlet = offer_outlet_key(offer, country)
         if outlet_counts.get(outlet) or not (
-            outlet == "amazon" or major_retailer(offer["retailer"], country, retailers)
+            outlet == "amazon" or major_retailer(offer["retailer"], country)
         ):
             continue
         offers.append(offer)
@@ -609,7 +647,7 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     for offer in ranked:
         if offer in offers:
             continue
-        outlet = offer_outlet_key(offer, country, retailers)
+        outlet = offer_outlet_key(offer, country)
         limit = 1 if outlet == "amazon" else 2
         if outlet_counts.get(outlet, 0) >= limit:
             continue
@@ -621,8 +659,7 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     for offer in offers:
         offer["price_per_wash"] = float(round(offer["price_per_wash"], 4))
         offer["preference_score"] = (preferences or {}).get(" ".join(brand_words(offer["retailer"] or "")), 0)
-    result = {"location": location, "reference_brand": brand, "reference_volume_l": 1.5, "country": country, "language": language, "offers": offers,
-              "retailer_discovery": discovery}
+    result = {"location": location, "reference_brand": brand, "reference_volume_l": 1.5, "country": country, "language": language, "offers": offers}
     return result
 
 
@@ -654,9 +691,9 @@ def shopping_message_with_urls(offers, message, language):
 
 def summarize_price_offers(result, language, country):
     brand = result["reference_brand"]
-    location = result["location"]
+    location = country_location(country)
     offers = resolve_outlet_sites(result["offers"], country, language, location)
-    result = {**result, "offers": offers, "language": language,
+    result = {**result, "offers": offers, "language": language, "location": location,
               "language_policy_version": PILOT_LANGUAGE_POLICY_VERSION}
     if not offers:
         message = (
@@ -681,7 +718,7 @@ def summarize_price_offers(result, language, country):
                 for offer in offers
             ],
             "country": country,
-            "city": location,
+            "location": location,
             "reference_brand": brand,
             "language": language,
         },
@@ -696,6 +733,6 @@ def summarize_price_offers(result, language, country):
 
 def pilot_prices(brand, language, location, country, *, refresh=False, postal_code=None, preferences=None):
     result = search_price_offers(
-        brand, language, location, country, refresh=refresh, postal_code=postal_code, preferences=preferences,
+        brand, language, location, country, refresh=refresh, preferences=preferences,
     )
     return summarize_price_offers(result, language, country)

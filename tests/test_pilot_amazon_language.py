@@ -17,11 +17,6 @@ def offer(source="Carrefour", price=10, link="https://www.carrefour.fr/item"):
 
 
 class AmazonSearchTests(unittest.TestCase):
-    def setUp(self):
-        discovery = patch('pilot_retailers.call_hoplite_agent', return_value=None)
-        discovery.start()
-        self.addCleanup(discovery.stop)
-
     def search(self, general, amazon, **kwargs):
         with patch.dict(os.environ, {"SERPAPI_API_KEY":"test-key"}), \
                 patch("pilot_oracle.shopping_results", return_value=general), \
@@ -47,7 +42,7 @@ class AmazonSearchTests(unittest.TestCase):
             {**offer("Amazon.fr", 2, "https://www.amazon.fr/dp/B000000002"), "title":"Persil Liquid 50 washes"},
             {**offer("Amazon.fr", 2, "https://www.amazon.fr/dp/B000000003"), "title":"Ariel liquid laundry detergent"},
             {**offer("Amazon.fr", 2, "https://www.amazon.fr/dp/B000000004"), "price":"EUR 2 ex VAT"},
-            {**offer("Amazon.fr", 2, "https://www.amazon.fr/dp/B000000005"), "delivery":["Delivery to Berlin"]},
+            {**offer("Amazon.fr", 2, "https://www.amazon.fr/dp/B000000005"), "delivery":["Delivery to Germany"]},
             offer("Amazon.de", 2, "https://www.amazon.de/dp/B000000006"),
             offer("Amazon Business", 2, "https://www.amazon.fr/dp/B000000007"),
         ]
@@ -93,7 +88,8 @@ class AmazonSearchTests(unittest.TestCase):
             params = get.call_args.kwargs["params"]
             self.assertEqual(params["engine"],"amazon")
             self.assertEqual(params["amazon_domain"],"amazon.fr")
-            self.assertEqual(params["delivery_zip"],"80000")
+            self.assertNotIn("delivery_zip", params)
+            self.assertNotIn("delivery_city", params)
             self.assertEqual(params["shipping_location"],"FR")
             self.assertEqual(params["no_cache"],"true")
             self.assertEqual(len(rows),1)
@@ -103,7 +99,7 @@ class AmazonSearchTests(unittest.TestCase):
             with patch("pilot_amazon.requests.get", return_value=response) as get:
                 pilot_amazon.amazon_results("Ariel","fr",city,country,"key",postal_code="12345")
                 params=get.call_args.kwargs["params"]
-                self.assertEqual(params["delivery_city"],city)
+                self.assertNotIn("delivery_city",params)
                 self.assertNotIn("delivery_zip",params)
                 self.assertEqual(params["amazon_domain"],"amazon."+country)
 

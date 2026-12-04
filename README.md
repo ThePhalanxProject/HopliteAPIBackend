@@ -77,16 +77,16 @@ progress in the participant's saved language. If Kimi is unavailable, the
 structured stock and reward fields are still returned with a null message.
 
 The authenticated `POST /pilot/prices` endpoint takes the brand and shopping
-location from Primio, for example
-`{"brand":"Ariel","city":"Amiens, France","country":"fr"}`.
+country from Primio, for example
+`{"brand":"Ariel","country":"fr"}`.
 Country is a two-letter country code. The participant's saved message language
 applies to every authenticated request. The search covers any
 pack size of the selected liquid laundry detergent brand. Eligible offers must
 state a wash count in the title. Ranking uses
 listed item price per wash, excluding delivery. Mixed currencies are not compared.
 
-Set `SERPAPI_API_KEY` for shopping. Primio asks the participant to enter a city
-and country, and the API uses those values to localize shopping results.
+Set `SERPAPI_API_KEY` for shopping. The API localizes shopping results using only
+the country. Legacy city and postcode values are accepted but ignored.
 Consumer offers can come from any seller and can link to Google Shopping.
 Listings marked wholesale, business-only, or ex-tax, and known wholesalers,
 are filtered before ranking. Unmarked offers may still need checkout checks
@@ -395,45 +395,39 @@ ORDER BY r.reset_number;
 
 ### Amazon lookup and Oracle language
 
-Every new price search and explicit price refresh first calls Kimi with Primio's
-city, country, optional postcode, saved language and the detergent category.
-Kimi identifies up to eight major consumer retailers for that area, including
-regional chains, and their seller-name aliases. This is a retailer discovery
-step based on Kimi's geographic retail knowledge, not proof of current store
-inventory or delivery availability. Names and aliases are validated, duplicates
-merged and Amazon excluded because it has a dedicated search. Kimi does not
-supply offer prices or trusted outlet URLs in this step.
+Every new price search and explicit price refresh uses the configured major
+retailer list for the supplied country. The Kimi retailer-discovery step has
+been removed. The backend runs the general Shopping lookup, a dedicated Amazon
+lookup and one targeted Shopping query per configured country retailer in
+parallel, with at most eight workers and an eight-second provider timeout.
+For France, targets remain E.Leclerc, Carrefour, Intermarché, Auchan, Super U
+and Lidl. Each retailer adds one provider lookup; France attempts eight total.
+Failed sources do not discard successful ones; the product search fails only
+when every source fails.
 
-The returned list drives targeted Shopping queries AND major-retailer ranking.
-The backend then runs the general Shopping lookup, the dedicated Amazon lookup
-and one query per discovered retailer concurrently (at most ten workers, with
-an eight-second timeout per provider request). The same app-supplied city,
-country and saved language apply to each Shopping lookup. Discovery has a
-30-second read timeout. If Kimi is unavailable or returns no usable retailers,
-the previous configured country list is used as a fallback. A successful Kimi
-list replaces the fixed targets; configured chains remain recognized when
-found in other results. No additional Primio request fields are required.
-
-Each discovered retailer adds a provider lookup (up to ten total including
-Amazon and the general search), plus the initial Kimi call. Failed sources do
-not discard successful ones; the whole product search fails only when every
-source fails. Source failures are logged with the target name and country.
-Saved search results include `retailer_discovery` with its `source` (`kimi` or
-`fallback`), location and chosen retailer targets/aliases, for tracing in
-`pilot_price_searches.result`. Primio should continue displaying only the Oracle
-message. Existing saved results are unchanged; refresh prices to run discovery.
+Geographic scope is country-only. Shopping queries use the supplied country
+code and its country name as the provider location. Amazon uses the country's
+marketplace and shipping country, with no delivery city or ZIP/postcode. Official
+outlet lookups also use only the country. No price-search provider receives the
+app's city or postcode. Legacy `city` and `postal_code` request fields are still
+accepted but ignored for price searches; `city` is now optional, so Primio may
+send just brand and country. Responses identify the country in `location`.
+Country-only matching allows other cities and postcodes, generic claims and
+missing destination claims. Explicit foreign-country fulfillment restrictions
+and nonlocal Amazon marketplaces are still excluded. Retailer names/domains
+alone are not treated as geographic evidence for non-Amazon offers.
 
 Search text starts with Primio's brand followed by `liquid detergent` in English
 or `lessive liquide` in French, according to the saved account language. General
 queries use exactly this text; targeted retailer queries append the quoted
 retailer name (for example `Dash lessive liquide "Carrefour"`). Amazon queries
 use the same base text and retain their local marketplace/site restriction.
-The direct Amazon engine uses the supplied postcode where supported; UAE, KSA
-and Egypt use the supplied city. Unsupported direct markets use an Amazon-targeted
-Shopping query instead. All lookups use the existing SERPAPI_API_KEY.
+All lookups use the existing SERPAPI_API_KEY. Kimi is called after the search to
+summarize the selected offers, with country-level location only. No additional
+Primio fields are required; refresh prices to replace older saved searches.
 
 Selection first includes the best eligible offer from each discovered local
-major retailer (including Kimi-discovered chains) and Amazon, ordered by the existing price-per-use/preference
+major retailer and Amazon, ordered by the existing price-per-use/preference
 ranking. It then appends up to five additional ranked offers. The list may exceed
 five results so an available chain is not displaced by another retailer's second
 offer. Amazon remains capped at one offer and each other outlet at two, with
@@ -446,7 +440,7 @@ B2B, Amazon Business, ex-VAT, multipack, used and explicitly conflicting-locatio
 offers are excluded. Results found in multiple searches are deduplicated by
 product URL/Amazon ASIN. Targeted results retain the provider's actual seller;
 they are never relabeled as the retailer named in the query. Official outlet
-homepages are resolved before a final Kimi call summarizes the selected offers. A seller
+homepages are resolved before Kimi summarizes the selected offers. A seller
 without a resolvable official URL is omitted, following the existing link rule.
 The selection policy applies to synchronous and progressive search results.
 

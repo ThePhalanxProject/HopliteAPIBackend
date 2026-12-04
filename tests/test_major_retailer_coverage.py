@@ -10,11 +10,6 @@ from test_retailer_diversity import offer
 
 
 class MajorRetailerCoverageTests(unittest.TestCase):
-    def setUp(self):
-        discovery = patch('pilot_retailers.call_hoplite_agent', return_value=None)
-        discovery.start()
-        self.addCleanup(discovery.stop)
-
     def test_country_selects_target_queries_with_app_brand_language_and_location(self):
         for country, city in (('fr', 'Amiens'), ('us', 'Boston'), ('ae', 'Dubai'), ('sa', 'Riyadh')):
             for language, words in (('en', 'liquid detergent'), ('fr', 'lessive liquide')):
@@ -28,10 +23,10 @@ class MajorRetailerCoverageTests(unittest.TestCase):
                     self.assertEqual({call.args[0] for call in shopping.call_args_list}, expected)
                     self.assertEqual(shopping.call_count, len(expected))
                     for call in shopping.call_args_list:
-                        self.assertEqual(call.args[1:], (city, country, language, 'key'))
+                        self.assertEqual(call.args[1:], (pilot_oracle.country_location(country), country, language, 'key'))
                         self.assertTrue(call.kwargs['refresh'])
-                    amazon.assert_called_once_with('Dash', language, city, country, 'key',
-                                                   refresh=True, postal_code='12345')
+                    amazon.assert_called_once_with('Dash', language, pilot_oracle.country_location(country), country, 'key',
+                                                   refresh=True)
 
     def test_targeted_source_can_succeed_when_general_and_amazon_fail(self):
         def shopping(query, *args, **kwargs):
@@ -80,7 +75,7 @@ class MajorRetailerCoverageTests(unittest.TestCase):
         rows = [offer('Carrefour', 10, 'good')]
         rows += [{**offer('Auchan', 10, 'wrong-brand'), 'title': 'Ariel Liquid 50 washes'},
                  {**offer('Lidl', 10, 'no-washes'), 'title': 'Dash Liquid 1.5 L'},
-                 {**offer('Super U', 10, 'wrong-city'), 'delivery': ['Delivery to Berlin']},
+                 {**offer('Super U', 10, 'wrong-city'), 'delivery': ['Delivery to Germany']},
                  {**offer('E.Leclerc', 10, 'b2b'), 'price': 'EUR 10 ex VAT'}]
         def shopping(query, *args, **kwargs):
             return rows if query.endswith('"Carrefour"') else []
@@ -108,7 +103,7 @@ class MajorRetailerCoverageTests(unittest.TestCase):
         with patch('pilot_oracle.shopping_results', return_value=[]) as shopping, \
              patch('pilot_oracle.amazon_results', return_value=[]) as amazon:
             self.assertEqual(pilot_oracle.combined_shopping_results('Dash', 'en', 'Unknown', 'zz', 'key'), [])
-        shopping.assert_called_once_with('Dash liquid detergent', 'Unknown', 'zz', 'en', 'key', refresh=False)
+        shopping.assert_called_once_with('Dash liquid detergent', 'ZZ', 'zz', 'en', 'key', refresh=False)
         amazon.assert_called_once()
 
 

@@ -19,7 +19,7 @@ class DetergentQueryTests(unittest.TestCase):
                         pilot_oracle.shopping_results(query, 'Amiens', 'fr', language, 'test-key')
                     params = get.call_args.kwargs['params']
                     self.assertEqual(params['q'], f'{brand} {category}')
-                    self.assertEqual(params['location'], 'Amiens')
+                    self.assertEqual(params['location'], 'France')
                     self.assertEqual(params['hl'], language)
 
     def test_amazon_query_language_follows_preference_not_country(self):
