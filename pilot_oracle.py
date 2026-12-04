@@ -15,7 +15,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from agent import AgentError, PILOT_LANGUAGE_POLICY_VERSION, call_hoplite_agent
-from pilot_amazon import AMAZON_MARKETPLACES, amazon_domain, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
+from pilot_amazon import AMAZON_MARKETPLACES, detergent_query, amazon_domain, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
 
 logger = logging.getLogger(__name__)
 
@@ -326,15 +326,7 @@ def major_retailer(retailer: str | None, country: str) -> bool:
 
 
 def shopping_query(brand: str, language: str, country: str) -> str:
-    category = "lessive liquide machine lavages" if language == "fr" else "liquid laundry detergent washes"
-    query = f"{brand} {category}"
-    chains = RETAIL_CHAINS.get(country, ())
-    if chains:
-        # Retailer names guide discovery. Offer eligibility remains seller-neutral.
-        general_terms = ("supermarché", "achat en ligne") if language == "fr" else ("supermarket", "buy online")
-        retailer_terms = " OR ".join(f'"{name}"' for name in (*chains, *general_terms))
-        query = f"{query} ({retailer_terms})"
-    return query
+    return detergent_query(brand, language)
 
 
 OFFICIAL_RETAILER_SITES = {

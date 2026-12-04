@@ -397,7 +397,14 @@ ORDER BY r.reset_number;
 
 Every new price search and explicit price refresh now starts two bounded lookups
 in parallel: the existing any-size Shopping search and an Amazon-specific lookup.
-Both use the existing SERPAPI_API_KEY. The Amazon lookup uses SerpApi's Amazon
+Both use the existing SERPAPI_API_KEY. The search text is the brand supplied by
+Primio followed by `liquid detergent` for English or `lessive liquide` for French.
+The saved account language controls this wording for both search sources,
+independently of country. For example, Dash becomes `Dash liquid detergent` or
+`Dash lessive liquide`. The general query has no wash-count words or retailer
+name list appended. Local retailer priority and diversity limits still apply
+to the returned offers. Amazon fallback Shopping queries retain their Amazon
+site restriction after this same base text. The Amazon lookup uses SerpApi's Amazon
 engine for supported local marketplaces, including France, USA, UAE and KSA.
 The app-supplied postcode is used where supported; UAE, KSA and Egypt use the
 app-supplied city. Markets without a supported direct Amazon engine use a

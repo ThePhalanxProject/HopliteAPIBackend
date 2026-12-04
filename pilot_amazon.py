@@ -68,20 +68,25 @@ def offer_identity(link):
     return link
 
 
+def detergent_query(brand, language):
+    category = "lessive liquide" if language == "fr" else "liquid detergent"
+    return f"{brand} {category}"
+
+
 def amazon_results(brand, language, location, country, key, *, refresh=False, postal_code=None):
     domain = AMAZON_MARKETPLACES.get(country)
-    category = "lessive liquide lavages" if domain in {"amazon.fr", "amazon.com.be"} else "liquid laundry detergent washes"
+    query = detergent_query(brand, language)
     direct = domain in DIRECT_AMAZON_DOMAINS
     if direct:
         params = {"engine": "amazon", "amazon_domain": domain,
-                  "k": f"{brand} {category}", "shipping_location": country.upper(), "api_key": key}
+                  "k": query, "shipping_location": country.upper(), "api_key": key}
         if domain in {"amazon.ae", "amazon.sa", "amazon.eg"}:
             params["delivery_city"] = location.split(",")[0].strip()
         elif postal_code:
             params["delivery_zip"] = postal_code
     else:
         target = f"site:{domain}" if domain else "Amazon"
-        params = {"engine": "google_shopping", "q": f"{brand} {category} {target}",
+        params = {"engine": "google_shopping", "q": f"{query} {target}",
                   "location": location, "gl": country, "hl": language, "api_key": key}
     if refresh:
         params["no_cache"] = "true"
