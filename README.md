@@ -395,38 +395,43 @@ ORDER BY r.reset_number;
 
 ### Amazon lookup and Oracle language
 
-Every new price search and explicit price refresh now starts two bounded lookups
-in parallel: the existing any-size Shopping search and an Amazon-specific lookup.
-Both use the existing SERPAPI_API_KEY. The search text is the brand supplied by
-Primio followed by `liquid detergent` for English or `lessive liquide` for French.
-The saved account language controls this wording for both search sources,
-independently of country. For example, Dash becomes `Dash liquid detergent` or
-`Dash lessive liquide`. The general query has no wash-count words or retailer
-name list appended. Local retailer priority and diversity limits still apply
-to the returned offers. Amazon fallback Shopping queries retain their Amazon
-site restriction after this same base text. The Amazon lookup uses SerpApi's Amazon
-engine for supported local marketplaces, including France, USA, UAE and KSA.
-The app-supplied postcode is used where supported; UAE, KSA and Egypt use the
-app-supplied city. Markets without a supported direct Amazon engine use a
-localized Amazon-targeted Shopping query instead.
+Every new price search and explicit price refresh runs the general Shopping
+lookup, a dedicated Amazon lookup, and one targeted Shopping query for every
+major retailer configured in `RETAIL_CHAINS` for the supplied country. The same
+app-supplied city, country and language apply to every Shopping lookup. For
+France this targets E.Leclerc, Carrefour, Intermarché, Auchan, Super U and Lidl.
+Lookups run concurrently with at most eight workers and an eight-second timeout
+per provider request. Each configured retailer adds a SerpApi lookup, so France
+now attempts eight lookups instead of two. A failed source does not discard
+successful results from the others; the whole search fails only if all sources
+fail. Individual source failures are logged with the retailer name and country.
 
-Amazon joins the major-retailer priority group. When a qualifying Amazon offer
-exists in the comparison currency, the best such offer is included among the
-five recommendations, alongside up to four other ranked offers. Amazon is limited
-to one result, and every other outlet to two results. Outlet aliases sharing a
-known official homepage are grouped together. Selection keeps the existing
-major-retailer and price-per-use ranking, skipping an outlet once its cap is
-reached and continuing to other eligible outlets. If fewer than five offers
-remain, fewer are returned; limits are never relaxed to fill the list. These
-rules apply before Kimi receives the offers and to staged search results.
-Offers still require the same brand, an explicit wash count, a positive listed consumer price,
-and compatible geographic evidence. B2B, Amazon Business, ex-VAT, multipack,
-used and explicitly conflicting-location offers are excluded. The same Amazon
-ASIN found in both sources is deduplicated. Known local Amazon marketplaces
-use their official homepage (for example https://www.amazon.fr/) in Oracle
-bullets. No offer is added if the lookup finds no eligible result. Either lookup
-can fail without discarding successful results from the other. Each new search
-may consume an additional SerpApi search credit.
+Search text starts with Primio's brand followed by `liquid detergent` in English
+or `lessive liquide` in French, according to the saved account language. General
+queries use exactly this text; targeted retailer queries append the quoted
+retailer name (for example `Dash lessive liquide "Carrefour"`). Amazon queries
+use the same base text and retain their local marketplace/site restriction.
+The direct Amazon engine uses the supplied postcode where supported; UAE, KSA
+and Egypt use the supplied city. Unsupported direct markets use an Amazon-targeted
+Shopping query instead. All lookups use the existing SERPAPI_API_KEY.
+
+Selection first includes the best eligible offer from each discovered local
+major retailer and Amazon, ordered by the existing price-per-use/preference
+ranking. It then appends up to five additional ranked offers. The list may exceed
+five results so an available chain is not displaced by another retailer's second
+offer. Amazon remains capped at one offer and each other outlet at two, with
+known outlet aliases grouped together. Only actual eligible results are included:
+a targeted search cannot guarantee a retailer stocks the requested brand.
+
+Offers require the same brand, an explicit wash count, a positive listed
+consumer price, a shared comparison currency and compatible geographic evidence.
+B2B, Amazon Business, ex-VAT, multipack, used and explicitly conflicting-location
+offers are excluded. Results found in multiple searches are deduplicated by
+product URL/Amazon ASIN. Targeted results retain the provider's actual seller;
+they are never relabeled as the retailer named in the query. Official outlet
+homepages are resolved before Kimi summarizes the selected offers. A seller
+without a resolvable official URL is omitted, following the existing link rule.
+The selection policy applies to synchronous and progressive search results.
 
 For all consumer-facing Kimi responses, the saved user language is authoritative:
 fr means French, en means English. Prompt instructions explicitly override the

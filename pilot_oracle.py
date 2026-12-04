@@ -314,15 +314,24 @@ RETAIL_CHAINS = {
 }
 
 
-def major_retailer(retailer: str | None, country: str) -> bool:
-    if amazon_retailer(retailer, country):
-        return True
+def retail_chain_name(retailer: str | None, country: str):
     seller = " ".join(brand_words(retailer or ""))
     for chain in RETAIL_CHAINS.get(country, ()):
         name = " ".join(brand_words(chain))
         if seller == name or seller.startswith(name + " "):
-            return True
-    return False
+            return chain
+    # Official aliases (for example Leclerc / E.Leclerc and Courses U / Super U)
+    # represent the same configured chain even when the seller label differs.
+    homepage = outlet_homepage(retailer, country, ())
+    if homepage:
+        for chain in RETAIL_CHAINS.get(country, ()):
+            if homepage == outlet_homepage(chain, country, ()):
+                return chain
+    return None
+
+
+def major_retailer(retailer: str | None, country: str) -> bool:
+    return amazon_retailer(retailer, country) or retail_chain_name(retailer, country) is not None
 
 
 def shopping_query(brand: str, language: str, country: str) -> str:
@@ -380,16 +389,14 @@ def offer_outlet_key(offer, country):
     links = (offer.get("outlet_url"), offer.get("url"))
     if amazon_retailer(retailer, country) or any(amazon_domain(link) for link in links):
         return "amazon"
+    chain = retail_chain_name(retailer, country)
+    if chain:
+        return "chain:" + " ".join(brand_words(chain))
     homepage = offer.get("outlet_url") or outlet_homepage(retailer, country, links)
     if homepage:
         host = (urlsplit(homepage).hostname or "").casefold().removeprefix("www.")
         return "site:" + host
-    seller = " ".join(brand_words(retailer or ""))
-    for chain in RETAIL_CHAINS.get(country, ()):
-        name = " ".join(brand_words(chain))
-        if seller == name or seller.startswith(name + " "):
-            return "chain:" + name
-    return "seller:" + seller
+    return "seller:" + " ".join(brand_words(retailer or ""))
 
 
 def find_official_outlet(retailer, country, language, location):
@@ -475,24 +482,33 @@ def resolve_outlet_sites(offers, country, language, location):
 
 
 def combined_shopping_results(brand, language, location, country, key, *, refresh=False, postal_code=None):
-    """Always attempt the general and Amazon searches concurrently."""
+    """Search generally, Amazon and each local major retailer concurrently."""
     rows, errors = [], []
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        general = executor.submit(
-            shopping_results, shopping_query(brand, language, country),
-            location, country, language, key, refresh=refresh,
-        )
-        amazon = executor.submit(
-            amazon_results, brand, language, location, country, key,
-            refresh=refresh, postal_code=postal_code,
-        )
-        for name, future in (("shopping", general), ("Amazon", amazon)):
+    chains = RETAIL_CHAINS.get(country, ())
+    query = shopping_query(brand, language, country)
+    with ThreadPoolExecutor(max_workers=min(8, len(chains) + 2)) as executor:
+        searches = [
+            ("shopping", executor.submit(
+                shopping_results, query, location, country, language, key, refresh=refresh,
+            )),
+            ("Amazon", executor.submit(
+                amazon_results, brand, language, location, country, key,
+                refresh=refresh, postal_code=postal_code,
+            )),
+        ]
+        searches.extend((chain, executor.submit(
+            shopping_results, f'{query} "{chain}"', location, country, language, key,
+            refresh=refresh,
+        )) for chain in chains)
+        for name, future in searches:
             try:
-                rows.extend(future.result())
+                source_rows = future.result()
+                rows.extend(source_rows)
+                logger.info("Price lookup %s country=%s results=%d", name, country, len(source_rows))
             except HTTPException as exc:
                 errors.append(exc)
                 logger.warning("%s lookup unavailable for country %s", name, country)
-    if len(errors) == 2:
+    if len(errors) == len(searches):
         raise errors[0]
     return rows
 
@@ -559,23 +575,32 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
             offer["price_per_wash"],
         )
     ranked = sorted((o for o in offers if o["currency"] == currency), key=rank)
-    # Keep the existing ranking, but cap each outlet before taking five offers.
-    # Amazon has a stricter cap of one, including marketplace/name aliases.
+    # First reserve the best eligible offer from Amazon and every local major
+    # outlet. A fixed five-result limit would hide chains in larger markets.
     offers = []
     outlet_counts = {}
-    best_amazon = None
     for offer in ranked:
         outlet = offer_outlet_key(offer, country)
-        if outlet == "amazon" and best_amazon is None:
-            best_amazon = offer
+        if outlet_counts.get(outlet) or not (
+            outlet == "amazon" or major_retailer(offer["retailer"], country)
+        ):
+            continue
+        offers.append(offer)
+        outlet_counts[outlet] = 1
+    # Then add up to five remaining ranked offers, preserving the outlet caps.
+    extra_count = 0
+    for offer in ranked:
+        if offer in offers:
+            continue
+        outlet = offer_outlet_key(offer, country)
         limit = 1 if outlet == "amazon" else 2
         if outlet_counts.get(outlet, 0) >= limit:
             continue
-        outlet_counts[outlet] = outlet_counts.get(outlet, 0) + 1
         offers.append(offer)
-    offers = offers[:5]
-    if best_amazon is not None and best_amazon not in offers:
-        offers = sorted([*offers[:4], best_amazon], key=rank)
+        outlet_counts[outlet] = outlet_counts.get(outlet, 0) + 1
+        extra_count += 1
+        if extra_count == 5:
+            break
     for offer in offers:
         offer["price_per_wash"] = float(round(offer["price_per_wash"], 4))
         offer["preference_score"] = (preferences or {}).get(" ".join(brand_words(offer["retailer"] or "")), 0)

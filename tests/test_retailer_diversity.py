@@ -38,7 +38,7 @@ class RetailerDiversityTests(unittest.TestCase):
         result = self.search(rows)
         self.assertEqual(Counter(o['retailer'] for o in result),
                          {'Carrefour': 2, 'Auchan': 1, 'Lidl': 1})
-        self.assertEqual([o['listed_price'] for o in result[:2]], ['EUR 1', 'EUR 2'])
+        self.assertEqual([o['listed_price'] for o in result if o['retailer'] == 'Carrefour'], ['EUR 1', 'EUR 2'])
 
     def test_only_one_amazon_when_it_is_the_only_eligible_outlet(self):
         rows = [offer(name, i + 1, i, domain='amazon.fr') for i, name in
@@ -56,7 +56,7 @@ class RetailerDiversityTests(unittest.TestCase):
         rows = [offer(name, i + 1, i) for i, name in
                 enumerate(('Carrefour', 'E.Leclerc', 'Intermarché', 'Auchan', 'Super U', 'Lidl'))]
         result = self.search(rows, [offer('Amazon.fr', 30, 'amazon', domain='amazon.fr')])
-        self.assertEqual(len(result), 5)
+        self.assertEqual(len(result), 7)
         self.assertEqual(sum(o['retailer'] == 'Amazon.fr' for o in result), 1)
         self.assertEqual([o['retailer'] for o in result[:4]],
                          ['Carrefour', 'E.Leclerc', 'Intermarché', 'Auchan'])

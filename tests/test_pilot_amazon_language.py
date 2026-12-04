@@ -30,7 +30,7 @@ class AmazonSearchTests(unittest.TestCase):
                 enumerate(("Carrefour","E.Leclerc","Intermarché","Auchan","Super U","Lidl"))]
         result = self.search(rows, [offer("Amazon.fr", 30, "https://www.amazon.fr/dp/B000000001")],
                              refresh=True, postal_code="80000")
-        self.assertEqual(len(result["offers"]), 5)
+        self.assertEqual(len(result["offers"]), 7)
         amazon = next(o for o in result["offers"] if o["retailer"]=="Amazon.fr")
         self.assertEqual(amazon["price_per_wash"], 0.6)
         self.assertEqual(amazon["outlet_url"], "https://www.amazon.fr/")
@@ -58,7 +58,7 @@ class AmazonSearchTests(unittest.TestCase):
         self.assertEqual(len(result["offers"]), 1)
 
     def test_searches_are_parallel_and_each_source_can_fail_independently(self):
-        barrier = Barrier(2)
+        barrier = Barrier(len(pilot_oracle.RETAIL_CHAINS["fr"]) + 2)
         def general(*args, **kwargs):
             barrier.wait(timeout=3)
             return [offer()]
@@ -68,13 +68,14 @@ class AmazonSearchTests(unittest.TestCase):
         with patch("pilot_oracle.shopping_results", side_effect=general), \
                 patch("pilot_oracle.amazon_results", side_effect=amazon):
             rows = pilot_oracle.combined_shopping_results("Ariel","fr","Amiens","fr","key")
-            self.assertEqual(len(rows), 1)
+            self.assertEqual(len(rows), 1 + len(pilot_oracle.RETAIL_CHAINS["fr"]))
         error = pilot_oracle.HTTPException(502, "unavailable")
         for failed in ("shopping_results", "amazon_results"):
             other = "amazon_results" if failed=="shopping_results" else "shopping_results"
             with patch("pilot_oracle."+failed, side_effect=error), \
                     patch("pilot_oracle."+other, return_value=[offer()]):
-                self.assertEqual(len(pilot_oracle.combined_shopping_results("Ariel","fr","Amiens","fr","key")), 1)
+                expected = 1 if failed == "shopping_results" else 1 + len(pilot_oracle.RETAIL_CHAINS["fr"])
+                self.assertEqual(len(pilot_oracle.combined_shopping_results("Ariel","fr","Amiens","fr","key")), expected)
 
     def test_uses_local_amazon_engine_and_delivery_parameters(self):
         response = Mock()
