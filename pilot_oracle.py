@@ -20,6 +20,7 @@ from pilot_product_evidence import SEARCH_TIMEOUT, WASH_COUNT, wash_evidence, of
 from pilot_amazon import AMAZON_MARKETPLACES, DIRECT_AMAZON_DOMAINS, country_location, detergent_query, amazon_domain, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
 
 logger = logging.getLogger(__name__)
+PRICE_ORDER_POLICY_VERSION = 1
 
 
 class OracleMessage(BaseModel):
@@ -661,6 +662,11 @@ def consumer_rejection_reason(row):
     return "invalid_or_blocked_product_link"
 
 
+def price_display_order(offer):
+    return (Decimal(str(offer["price_per_wash"])),
+            (offer.get("retailer") or "").casefold(), offer.get("title") or "")
+
+
 def search_price_offers(brand, language, location, country, *, refresh=False, postal_code=None, preferences=None):
     key = getenv("SERPAPI_API_KEY")
     if not key:
@@ -775,6 +781,8 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
         extra_count += 1
         if extra_count == 5:
             break
+    # Coverage/preferences determine inclusion; displayed prices always ascend globally.
+    offers.sort(key=price_display_order)
     diagnostics["comparison_currency"] = currency
     selected = {o["_trace_index"] for o in offers}
     for offer in eligible:
@@ -791,7 +799,8 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
         offer.pop("_trace_index", None)
         offer["price_per_wash"] = float(round(offer["price_per_wash"], 4))
         offer["preference_score"] = (preferences or {}).get(" ".join(brand_words(offer["retailer"] or "")), 0)
-    result = {"location": location, "reference_brand": brand, "reference_volume_l": 1.5, "country": country, "language": language, "offers": offers, "diagnostics": diagnostics}
+    result = {"location": location, "reference_brand": brand, "reference_volume_l": 1.5, "country": country, "language": language, "offers": offers, "diagnostics": diagnostics,
+              "price_order_policy_version": PRICE_ORDER_POLICY_VERSION}
     return result
 
 
@@ -824,7 +833,7 @@ def shopping_message_with_urls(offers, message, language):
 def summarize_price_offers(result, language, country):
     brand = result["reference_brand"]
     location = country_location(country)
-    offers = resolve_outlet_sites(result["offers"], country, language, location)
+    offers = resolve_outlet_sites(sorted(result["offers"], key=price_display_order), country, language, location)
     if "diagnostics" in result:
         retained = {o["url"] for o in offers}
         trace = {**result["diagnostics"], "candidates": [dict(c) for c in result["diagnostics"]["candidates"]]}
@@ -833,7 +842,8 @@ def summarize_price_offers(result, language, country):
                 candidate.update(decision="rejected", reason="official_outlet_url_unresolved")
         result = {**result, "diagnostics": trace}
     result = {**result, "offers": offers, "language": language, "location": location,
-              "language_policy_version": PILOT_LANGUAGE_POLICY_VERSION}
+              "language_policy_version": PILOT_LANGUAGE_POLICY_VERSION,
+              "price_order_policy_version": PRICE_ORDER_POLICY_VERSION}
     if not offers:
         message = (
             f"Je n’ai trouvé aucune offre {brand} correspondant à votre recherche à {location} ({country.upper()})."

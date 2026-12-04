@@ -79,7 +79,8 @@ def call_hoplite_agent(payload: Dict[str, Any], test_mode: bool = False, app_mod
         instruction = (
             "Write only a Markdown bullet list inside the JSON message string. "
             "Use exactly one bullet for every supplied offer, in the supplied order. "
-            "The backend orders major retail chains in the requested country first. "
+            "The backend orders all offers from lowest to highest actual price per use, regardless of retailer. "
+            "Never reorder the supplied offers or group them by retailer. "
             "Each bullet MUST have exactly these four parts, separated by ' | ': "
             "concise product name | pack price | price per use | bold outlet name followed by its full visible URL. "
             "For English, use '- Product name | Pack: CURRENCY**AMOUNT** | "
@@ -146,7 +147,7 @@ def call_hoplite_agent(payload: Dict[str, Any], test_mode: bool = False, app_mod
             "Otherwise, for an event earning points, mention points_to_next_cashback until the next €1. "
             "Use supplied numbers exactly. Omit reward claims for a stock-only update. "
             "For shopping only, format the message as a Markdown bullet list using '- '. "
-            "Use one bullet for each supplied offer, in the exact supplied order, with major retail chains first. Within each bullet, bold the outlet name when present "
+            "Use one bullet for each supplied offer, in the exact supplied price-per-use order from lowest to highest across all retailers. Within each bullet, bold the outlet name when present "
             "and the numeric price per wash using double asterisks. Leave the currency symbol, per-wash "
             "unit and all other wording unbolded. Make the bold outlet name clickable with Markdown [**Outlet**](<url>), using the exact supplied URL for that offer. If no outlet name is supplied, use a localized clickable Buy link. Never invent or alter links. Put the Markdown inside the JSON message string. "
             "For shopping, use only the supplied offers and their listed prices per wash and currencies. If the retailer name is absent, omit it. Never suggest other sellers, lead with the pack price, or imply local store "

@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from consumption import _to_utc
-from pilot_oracle import PILOT_LANGUAGE_POLICY_VERSION, OracleMessage, PriceSearch, brand_words, oracle_copy, pilot_prices, stock_message, stock_message_payload
+from pilot_oracle import PRICE_ORDER_POLICY_VERSION, price_display_order, PILOT_LANGUAGE_POLICY_VERSION, OracleMessage, PriceSearch, brand_words, oracle_copy, pilot_prices, stock_message, stock_message_payload
 from pilot_surveys import SURVEY_VERSION, LegacySurveyAnswers, VersionTwoSurveyAnswers, SurveyAnswers, SurveyView, activate_usage_survey, current_survey, pending_survey, save_survey_answers, saved_survey_answers, survey_is_eligible, survey_questions, survey_view
 from pilot_language import account_language
 from pilot_rewards import ensure_reward_account, sync_reward_account
@@ -607,11 +607,14 @@ def read_price_search(
     if (
         search.status == "complete" and search.result
         and (search.result.get("language") != language
-             or search.result.get("language_policy_version") != PILOT_LANGUAGE_POLICY_VERSION)
+             or search.result.get("language_policy_version") != PILOT_LANGUAGE_POLICY_VERSION
+             or search.result.get("price_order_policy_version") != PRICE_ORDER_POLICY_VERSION)
     ):
         search.result = {
             **search.result, "language": language, "message": None,
             "language_policy_version": PILOT_LANGUAGE_POLICY_VERSION,
+            "price_order_policy_version": PRICE_ORDER_POLICY_VERSION,
+            "offers": sorted(search.result.get("offers", []), key=price_display_order),
             "message_source": None,
         }
         search.status = "summarizing"

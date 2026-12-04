@@ -184,7 +184,8 @@ search are accepted. For Markdown links, match the tapped URL to offers[].url.
 Preferences are scoped to the participant, brand and country. A click adds one
 signal, a selection two; clicking and selecting the same offer in one search
 counts as two total. Each signal gives a 5% ranking advantage, capped at 15%.
-Major retailers remain first. Listed prices remain the actual prices. Saved
+Major retailers retain their inclusion priority. Displayed prices ascend across
+all retailers, using the actual prices. Saved
 preferences persist when old search snapshots expire and are cleared by the
 password-protected account reset. Both synchronous and progressive searches
 apply the scores and include preference_score in each returned offer.
@@ -294,6 +295,22 @@ For regression checks, install `httpx` alongside the application dependencies
 and run `python -m unittest discover -s tests -v`. Tests use a temporary SQLite
 database and do not connect to the deployed database.
 
+
+### Display order and country retailer configuration
+
+The complete selected list is sorted by actual price per wash, lowest first,
+across major retailers, Amazon and other sellers. Retailer coverage, learned
+preferences and the two-per-outlet/one-Amazon caps still control selection;
+they do not override the visible price order. The final Oracle summary uses
+that same order. Price-order policy version 1 refreshes old saved messages on
+their next GET, reusing existing offers rather than repeating provider searches.
+
+Major-retailer lists are manually maintained in `RETAIL_CHAINS` in
+`pilot_oracle.py`. Primio's two-letter `country` selects the corresponding list.
+These are configured market targets, not a live ranking of retailer size.
+They do not automatically change with popularity, city or postcode. Kimi does
+not choose retailers. France currently includes E.Leclerc, Carrefour,
+Intermarché, Auchan, Super U, Lidl and Monoprix; Amazon is handled separately.
 
 ### Retailer discovery corrections and price-search tracing
 
@@ -513,9 +530,12 @@ All lookups use the existing SERPAPI_API_KEY. Kimi is called after the search to
 summarize the selected offers, with country-level location only. No additional
 Primio fields are required; refresh prices to replace older saved searches.
 
-Selection first includes the best eligible offer from each discovered local
-major retailer and Amazon, ordered by the existing price-per-use/preference
-ranking. It then appends up to five additional ranked offers. The list may exceed
+Selection reserves the best eligible offer from each available local major
+retailer and Amazon, using the existing price-per-use/preference selection.
+It then includes up to five additional ranked offers. After selection, ALL
+included offers are displayed together in ascending actual price per wash,
+regardless of retailer. Preferences never make the displayed prices appear out
+of order; they only affect inclusion. Kimi preserves this supplied order. The list may exceed
 five results so an available chain is not displaced by another retailer's second
 offer. Amazon remains capped at one offer and each other outlet at two, with
 known outlet aliases grouped together. Only actual eligible results are included:
