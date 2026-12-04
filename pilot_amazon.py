@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 import pycountry
 import requests
 from fastapi import HTTPException
-from pilot_product_evidence import SEARCH_TIMEOUT
+from pilot_product_evidence import SEARCH_TIMEOUT, provider_results, provider_failure
 
 AMAZON_MARKETPLACES = {
     "ae": "amazon.ae", "au": "amazon.com.au", "be": "amazon.com.be",
@@ -97,11 +97,9 @@ def amazon_results(brand, language, location, country, key, *, refresh=False, po
         response = requests.get("https://serpapi.com/search.json", params=params, timeout=SEARCH_TIMEOUT)
         response.raise_for_status()
         data = response.json()
-        rows = data.get("organic_results" if direct else "shopping_results", [])
-        if data.get("error") or not isinstance(rows, list):
-            raise ValueError("Invalid Amazon search response")
-    except (requests.RequestException, ValueError, AttributeError):
-        raise HTTPException(502, "Amazon search is temporarily unavailable") from None
+        rows = provider_results(data, "organic_results" if direct else "shopping_results")
+    except (requests.RequestException, ValueError, AttributeError) as exc:
+        raise provider_failure(exc, "Amazon search is temporarily unavailable") from None
 
     results = []
     for row in rows:

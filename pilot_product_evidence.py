@@ -14,6 +14,56 @@ WASH_COUNT = re.compile(r'\b(?:x\s*)?([1-9][0-9]{0,3})\s*(?:lavages?|lessives?|d
 WASH_LABEL = re.compile(r'\b(?:nombre de lavages|nombre de doses|number of washes|number of loads|wash count)\s*[:=\-]?\s*([1-9][0-9]{0,3})\b', re.I)
 
 
+
+class ProviderResponseError(ValueError):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def provider_results(data, field):
+    if not isinstance(data, dict):
+        raise ProviderResponseError("invalid_response")
+    if data.get("error"):
+        text = str(data["error"]).casefold()
+        if any(word in text for word in ("run out", "quota", "credits", "searches left", "search limit")):
+            code = "quota_exhausted"
+        elif any(word in text for word in ("rate", "too many", "concurrent", "throughput")):
+            code = "rate_limited"
+        elif any(word in text for word in ("api key", "unauthorized", "authentication", "invalid key")):
+            code = "authentication"
+        else:
+            code = "provider_response_error"
+        raise ProviderResponseError(code)
+    rows = data.get(field, [])
+    if not isinstance(rows, list):
+        raise ProviderResponseError("invalid_response")
+    return rows
+
+
+def provider_failure(cause, message):
+    # Never include exception strings: requests errors may embed the API key URL.
+    error = HTTPException(502, message)
+    response = getattr(cause, "response", None)
+    status = getattr(response, "status_code", None)
+    error.provider_status = status if isinstance(status, int) else None
+    if isinstance(cause, ProviderResponseError):
+        error.provider_error = cause.code
+    elif isinstance(cause, requests.Timeout):
+        error.provider_error = "timeout"
+    elif error.provider_status == 429:
+        error.provider_error = "rate_limited"
+    elif error.provider_status in (401, 403):
+        error.provider_error = "authentication_or_access_denied"
+    elif error.provider_status is not None:
+        error.provider_error = "upstream_http_error"
+    elif isinstance(cause, requests.RequestException):
+        error.provider_error = "network_error"
+    else:
+        error.provider_error = "invalid_response"
+    return error
+
+
 def wash_evidence(row):
     counts, sources = set(), []
     for source, value in [('title', row.get('title')), ('product_details', row.get('_product_details')),
@@ -59,7 +109,7 @@ def exact_price(value, currency=None):
     return {'price': f'{code} {amount:.2f}', 'extracted_price': amount}
 
 
-def retailer_site_results(query, retailer, domains, location, country, language, key, *, refresh=False, diagnostics=None):
+def retailer_site_results(query, retailer, domains, location, country, language, key, *, refresh=False, diagnostics=None, candidate_filter=None):
     params = {'engine': 'google', 'q': query, 'location': location, 'gl': country, 'hl': language, 'api_key': key, 'num': 10}
     if refresh:
         params['no_cache'] = 'true'
@@ -67,11 +117,9 @@ def retailer_site_results(query, retailer, domains, location, country, language,
         response = requests.get('https://serpapi.com/search.json', params=params, timeout=SEARCH_TIMEOUT)
         response.raise_for_status()
         data = response.json()
-        rows = data.get('organic_results', [])
-        if data.get('error') or not isinstance(rows, list):
-            raise ValueError('Invalid organic results')
-    except (requests.RequestException, ValueError, AttributeError):
-        raise HTTPException(502, 'Retailer site search is temporarily unavailable') from None
+        rows = provider_results(data, 'organic_results')
+    except (requests.RequestException, ValueError, AttributeError) as exc:
+        raise provider_failure(exc, 'Retailer site search is temporarily unavailable') from None
     if diagnostics is not None:
         diagnostics['raw_count'] = len(rows)
         diagnostics['discarded_links'] = []
@@ -84,6 +132,11 @@ def retailer_site_results(query, retailer, domains, location, country, language,
         if not official_url(link, domains):
             if diagnostics is not None:
                 diagnostics['discarded_links'].append({'url': str(link or '')[:2048], 'reason': 'outside_official_domain'})
+            continue
+        if candidate_filter is not None and not candidate_filter(row):
+            if diagnostics is not None:
+                diagnostics['discarded_links'].append({'url': str(link)[:2048],
+                    'title': str(row.get('title') or '')[:500], 'reason': 'brand_mismatch'})
             continue
         candidate = {**row, 'source': retailer, 'product_link': link, '_official_domains': list(domains)}
         prices = []

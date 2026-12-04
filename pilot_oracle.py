@@ -16,7 +16,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from agent import AgentError, PILOT_LANGUAGE_POLICY_VERSION, call_hoplite_agent
-from pilot_product_evidence import SEARCH_TIMEOUT, WASH_COUNT, wash_evidence, official_url, retailer_site_results, fetch_product_details
+from pilot_product_evidence import SEARCH_TIMEOUT, WASH_COUNT, wash_evidence, official_url, retailer_site_results, fetch_product_details, provider_results, provider_failure
 from pilot_amazon import AMAZON_MARKETPLACES, DIRECT_AMAZON_DOMAINS, country_location, detergent_query, amazon_domain, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
 
 logger = logging.getLogger(__name__)
@@ -142,12 +142,9 @@ def shopping_results(query, location, country, language, key, *, refresh=False):
         )
         response.raise_for_status()
         data = response.json()
-        results = data.get("shopping_results", [])
-        if data.get("error") or not isinstance(results, list):
-            raise ValueError("Invalid shopping results")
-        return results
-    except (requests.RequestException, ValueError, AttributeError):
-        raise HTTPException(502, "Shopping search is temporarily unavailable") from None
+        return provider_results(data, "shopping_results")
+    except (requests.RequestException, ValueError, AttributeError) as exc:
+        raise provider_failure(exc, "Shopping search is temporarily unavailable") from None
 
 
 def brand_words(value: str) -> list[str]:
@@ -158,16 +155,25 @@ def brand_words(value: str) -> list[str]:
 def matches_brand(row: dict, title: str, requested: list[str]) -> bool:
     if not requested:
         return False
+    requested_key = "".join(requested)
     listed_brand = row.get("brand")
     if isinstance(listed_brand, str) and listed_brand.strip():
-        return brand_words(listed_brand) == requested
+        return "".join(brand_words(listed_brand)) == requested_key
 
     words = brand_words(title)
     if set(words) & {"alternative", "compatible", "equivalent", "replacement", "substitute"}:
         return False
-    # Match the complete brand token sequence anywhere in the product title.
-    return any(words[i:i + len(requested)] == requested
-               for i in range(len(words) - len(requested) + 1))
+    # Retailer punctuation and spacing can split a brand: Xtra == X-TRA == X TRA.
+    # Join whole adjacent tokens, preserving boundaries against Dashcam / Extra.
+    for index in range(len(words)):
+        candidate = ""
+        for word in words[index:]:
+            candidate += word
+            if candidate == requested_key:
+                return True
+            if len(candidate) >= len(requested_key):
+                break
+    return False
 
 
 
@@ -546,6 +552,9 @@ def combined_shopping_results(brand, language, location, country, key, *, refres
     location = country_location(country)
     rows, errors = [], []
     query = shopping_query(brand, language, country)
+    requested = brand_words(brand)
+    def candidate_filter(row):
+        return isinstance(row.get("title"), str) and matches_brand(row, row["title"], requested)
     with ThreadPoolExecutor(max_workers=min(10, len(RETAIL_CHAINS.get(country, ())) + 2)) as executor:
         jobs = []
         def submit(name, engine, text, function, *args, **kwargs):
@@ -568,7 +577,8 @@ def combined_shopping_results(brand, language, location, country, key, *, refres
                 site_terms = " OR ".join(f"site:{domain}" for domain in domains)
                 site_query = f"{query} ({site_terms})" if len(domains) > 1 else f"{query} {site_terms}"
                 submit(chain, "google", site_query, retailer_site_results,
-                       site_query, chain, domains, location, country, language, key, refresh=refresh)
+                       site_query, chain, domains, location, country, language, key, refresh=refresh,
+                       candidate_filter=candidate_filter)
             else:
                 chain_query = f'{query} "{chain}"'
                 submit(chain, "google_shopping_keyword_fallback", chain_query, shopping_results,
@@ -582,7 +592,8 @@ def combined_shopping_results(brand, language, location, country, key, *, refres
                             for row in source_rows)
             except HTTPException as exc:
                 errors.append(exc)
-                record.update(status="failed", error="provider_unavailable", http_status=exc.status_code)
+                record.update(status="failed", error=getattr(exc, "provider_error", "provider_unavailable"),
+                              http_status=exc.status_code, upstream_status=getattr(exc, "provider_status", None))
                 logger.warning("%s lookup unavailable for country %s", name, country)
     if len(errors) == len(jobs):
         errors[0].diagnostics = diagnostics

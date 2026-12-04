@@ -304,13 +304,18 @@ These targets use SerpApi's Google organic search with a `site:` restriction
 then validate that returned URLs belong to that retailer's domain. E.Leclerc
 targets include both `e.leclerc` and `leclercdrive.fr`, grouped as one outlet. Only the
 actual official-domain result is attributed to the retailer. Product URLs are
-preferred over category pages, with at most three candidate pages per retailer.
+preferred over category pages. Wrong-brand pages are skipped before the
+three-product-candidate limit per retailer, and their reasons are recorded in
+`diagnostics.queries[].discarded_links`.
 Markets without configured official domains retain the keyword Shopping
 fallback, identified explicitly in the trace as `google_shopping_keyword_fallback`.
 The general Shopping and dedicated Amazon lookups remain in parallel.
 
-Brand matching accepts the complete brand token sequence anywhere in the title,
-including after descriptive French words. Explicit contradictory brand metadata,
+Brand matching accepts the complete brand anywhere in the title, including
+retailer punctuation/spacing variants: `Xtra`, `X-TRA`, `X–TRA` and `X TRA` map
+to the same brand in titles, explicit brand metadata and fetched product checks.
+Only whole adjacent tokens are joined; `Extra`, `Xtramax`, `Dashcam` and other
+brands remain different. Descriptive French words may precede the brand. Explicit contradictory brand metadata,
 substrings such as Dashcam, and alternative/compatible product wording still fail.
 Wash counts support `44 lavages`, `x44 Lavages`, and explicit product properties
 such as `Nombre de lavages: 44`. Indexed snippets/descriptions/extensions and
@@ -334,6 +339,10 @@ Reasons distinguish brand mismatch, business-only offers, multipacks, country
 conflicts, missing pack prices, missing/ambiguous wash counts, duplicates,
 comparison currency, outlet/result limits and unresolved official homepages.
 Detail status records blocked HTTP pages, timeouts and unavailable product data.
+Provider query errors additionally distinguish `timeout`, `rate_limited`,
+`quota_exhausted`, `authentication`, `authentication_or_access_denied`,
+`network_error`, `upstream_http_error` and invalid/provider responses. When known,
+`upstream_status` records the upstream HTTP status independently of API HTTP 502.
 API keys and raw provider error URLs are never stored. Failed searches retain
 query diagnostics in both synchronous and progressive modes. Kimi receives only
 the selected offers; Primio should continue displaying only its message.
