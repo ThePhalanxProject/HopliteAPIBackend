@@ -69,7 +69,9 @@ def run_price_search(search_id: str, query: PriceSearch, language: str) -> None:
         )
     except Exception as exc:
         logger.warning("Pilot price search %s failed (%s)", search_id, type(exc).__name__)
-        save_progress(search_id, "failed")
+        trace = getattr(exc, "diagnostics", None)
+        save_progress(search_id, "failed", {"diagnostics": trace, "reference_brand": query.brand,
+                                            "country": query.country} if trace else None)
         return
 
     if result["offers"]:

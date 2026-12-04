@@ -16,7 +16,8 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from agent import AgentError, PILOT_LANGUAGE_POLICY_VERSION, call_hoplite_agent
-from pilot_amazon import AMAZON_MARKETPLACES, country_location, detergent_query, amazon_domain, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
+from pilot_product_evidence import SEARCH_TIMEOUT, WASH_COUNT, wash_evidence, official_url, retailer_site_results, fetch_product_details
+from pilot_amazon import AMAZON_MARKETPLACES, DIRECT_AMAZON_DOMAINS, country_location, detergent_query, amazon_domain, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
 
 logger = logging.getLogger(__name__)
 
@@ -123,10 +124,6 @@ def stock_message(
     )
 
 
-WASH_COUNT = re.compile(
-    r"\b([1-9][0-9]{0,3})\s*(?:lavages?|lessives?|doses?|wash(?:es)?|loads?)\b",
-    re.IGNORECASE,
-)
 MULTIPACK = re.compile(r"\b(?:lot de|pack of|multipack|[2-9]\s*[x×])\b", re.IGNORECASE)
 
 
@@ -141,7 +138,7 @@ def shopping_results(query, location, country, language, key, *, refresh=False):
         response = requests.get(
             "https://serpapi.com/search.json",
             params=params,
-            timeout=8,
+            timeout=SEARCH_TIMEOUT,
         )
         response.raise_for_status()
         data = response.json()
@@ -168,14 +165,10 @@ def matches_brand(row: dict, title: str, requested: list[str]) -> bool:
     words = brand_words(title)
     if set(words) & {"alternative", "compatible", "equivalent", "replacement", "substitute"}:
         return False
-    # Listings often begin with a product category before naming the brand.
-    category_prefix = {"lessive", "liquide", "liquid", "laundry", "detergent", "de", "marque"}
-    for index in range(len(words)):
-        if words[index:index + len(requested)] == requested:
-            return True
-        if words[index] not in category_prefix:
-            return False
-    return False
+    # Match the complete brand token sequence anywhere in the product title.
+    return any(words[i:i + len(requested)] == requested
+               for i in range(len(words) - len(requested) + 1))
+
 
 
 BUSINESS_ONLY = re.compile(
@@ -201,7 +194,7 @@ def consumer_offer(row):
 
     metadata = " ".join(
         str(row.get(field) or "")
-        for field in ("source", "title", "price", "snippet", "extensions", "tag", "badge", "details_and_offers", "seller", "seller_name", "offers")
+        for field in ("source", "title", "price", "snippet", "extensions", "tag", "badge", "details_and_offers", "seller", "seller_name", "offers", "_product_details")
     )
     if BUSINESS_ONLY.search(metadata) or "amazon business" in metadata.casefold():
         return None
@@ -358,7 +351,7 @@ RETAIL_CHAINS = {
     "de": ("Edeka", "REWE", "Kaufland", "Lidl", "Aldi"),
     "eg": ("Carrefour", "Spinneys", "Hyper One", "Kazyon"),
     "es": ("Mercadona", "Carrefour", "Lidl", "Dia", "Alcampo"),
-    "fr": ("E.Leclerc", "Carrefour", "Intermarché", "Auchan", "Super U", "Lidl"),
+    "fr": ("E.Leclerc", "Carrefour", "Intermarché", "Auchan", "Super U", "Lidl", "Monoprix"),
     "gb": ("Tesco", "Sainsbury's", "Asda", "Morrisons", "Waitrose"),
     "it": ("Conad", "Coop", "Esselunga", "Lidl", "Eurospin"),
     "sa": ("Panda", "Al Othaim Markets", "LuLu Hypermarket", "Danube", "BinDawood", "Tamimi Markets"),
@@ -396,12 +389,14 @@ OFFICIAL_RETAILER_SITES = {
         "carrefour": "https://www.carrefour.fr/",
         "e leclerc": "https://www.e.leclerc/",
         "leclerc": "https://www.e.leclerc/",
+        "leclercdrive": "https://www.e.leclerc/",
         "intermarche": "https://www.intermarche.com/",
         "auchan": "https://www.auchan.fr/",
         "super u": "https://www.coursesu.com/",
         "hyper u": "https://www.coursesu.com/",
         "courses u": "https://www.coursesu.com/",
         "lidl": "https://www.lidl.fr/",
+        "monoprix": "https://courses.monoprix.fr/",
     },
 }
 
@@ -469,7 +464,7 @@ def find_official_outlet(retailer, country, language, location):
                 "engine": "google", "q": f"{retailer} {country_name} official online store",
                 "gl": country, "hl": language, "location": country_location(country), "api_key": key,
             },
-            timeout=8,
+            timeout=SEARCH_TIMEOUT,
         )
         response.raise_for_status()
         data = response.json()
@@ -535,37 +530,124 @@ def resolve_outlet_sites(offers, country, language, location):
     ]
 
 
-def combined_shopping_results(brand, language, location, country, key, *, refresh=False, postal_code=None):
-    """Search generally, Amazon and each local major retailer concurrently."""
+def retailer_domains(retailer, country):
+    homepage = outlet_homepage(retailer, country, ())
+    if not homepage:
+        return ()
+    host = (urlsplit(homepage).hostname or "").removeprefix("www.")
+    if host == "courses.monoprix.fr":
+        return ("monoprix.fr",)
+    if host == "e.leclerc":
+        return ("e.leclerc", "leclercdrive.fr")
+    return (host,)
+
+
+def combined_shopping_results(brand, language, location, country, key, *, refresh=False, postal_code=None, diagnostics=None):
     location = country_location(country)
     rows, errors = [], []
-    chains = RETAIL_CHAINS.get(country, ())
     query = shopping_query(brand, language, country)
-    with ThreadPoolExecutor(max_workers=min(8, len(chains) + 2)) as executor:
-        searches = [
-            ("shopping", executor.submit(
-                shopping_results, query, location, country, language, key, refresh=refresh,
-            )),
-            ("Amazon", executor.submit(
-                amazon_results, brand, language, location, country, key,
-                refresh=refresh,
-            )),
-        ]
-        searches.extend((chain, executor.submit(
-            shopping_results, f'{query} "{chain}"', location, country, language, key,
-            refresh=refresh,
-        )) for chain in chains)
-        for name, future in searches:
+    with ThreadPoolExecutor(max_workers=min(10, len(RETAIL_CHAINS.get(country, ())) + 2)) as executor:
+        jobs = []
+        def submit(name, engine, text, function, *args, **kwargs):
+            record = {"source": name, "engine": engine, "query": text, "status": "searching"}
+            if diagnostics is not None:
+                diagnostics.setdefault("queries", []).append(record)
+            if function is retailer_site_results:
+                kwargs["diagnostics"] = record
+            jobs.append((name, record, executor.submit(function, *args, **kwargs)))
+        submit("shopping", "google_shopping", query, shopping_results,
+               query, location, country, language, key, refresh=refresh)
+        amazon_market = AMAZON_MARKETPLACES.get(country)
+        amazon_engine = "amazon" if amazon_market in DIRECT_AMAZON_DOMAINS else "google_shopping"
+        amazon_query = query if amazon_engine == "amazon" else f"{query} {('site:' + amazon_market) if amazon_market else 'Amazon'}"
+        submit("Amazon", amazon_engine, amazon_query, amazon_results,
+               brand, language, location, country, key, refresh=refresh)
+        for chain in RETAIL_CHAINS.get(country, ()):
+            domains = retailer_domains(chain, country)
+            if domains:
+                site_terms = " OR ".join(f"site:{domain}" for domain in domains)
+                site_query = f"{query} ({site_terms})" if len(domains) > 1 else f"{query} {site_terms}"
+                submit(chain, "google", site_query, retailer_site_results,
+                       site_query, chain, domains, location, country, language, key, refresh=refresh)
+            else:
+                chain_query = f'{query} "{chain}"'
+                submit(chain, "google_shopping_keyword_fallback", chain_query, shopping_results,
+                       chain_query, location, country, language, key, refresh=refresh)
+        for name, record, future in jobs:
             try:
                 source_rows = future.result()
-                rows.extend(source_rows)
-                logger.info("Price lookup %s country=%s results=%d", name, country, len(source_rows))
+                record.update(status="complete", candidate_count=len(source_rows))
+                record.setdefault("raw_count", len(source_rows))
+                rows.extend({**row, "_search_source": name} if isinstance(row, dict) else row
+                            for row in source_rows)
             except HTTPException as exc:
                 errors.append(exc)
+                record.update(status="failed", error="provider_unavailable", http_status=exc.status_code)
                 logger.warning("%s lookup unavailable for country %s", name, country)
-    if len(errors) == len(searches):
+    if len(errors) == len(jobs):
+        errors[0].diagnostics = diagnostics
         raise errors[0]
     return rows
+
+
+def enrich_product_rows(rows, requested, country):
+    # Only configured official domains are fetched; redirects stay on those domains.
+    domains = tuple({domain for chain in RETAIL_CHAINS.get(country, ())
+                     for domain in retailer_domains(chain, country)})
+    pending = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("title"), str):
+            continue
+        if not matches_brand(row, row["title"], requested) or MULTIPACK.search(row["title"]) or consumer_offer(row) is None:
+            continue
+        counts, _ = wash_evidence(row)
+        amount = row.get("extracted_price")
+        has_price = isinstance(amount, (int, float)) and not isinstance(amount, bool) and isfinite(amount) and amount > 0
+        if counts and has_price:
+            continue
+        link = next((row.get(field) for field in ("link", "product_link")
+                     if official_url(row.get(field), domains)), None)
+        if not link:
+            row["_detail_status"] = "no_official_product_url"
+            continue
+        pending.setdefault(row.get("source") or "unknown", {}).setdefault(link, []).append(row)
+    # Round-robin across retailers prevents the first merchant consuming the budget.
+    queues = [list(group.items()) for group in pending.values()]
+    chosen = {}
+    while any(queues) and len(chosen) < 16:
+        for queue in queues:
+            if queue and len(chosen) < 16:
+                link, related = queue.pop(0)
+                chosen.setdefault(link, []).extend(related)
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = {link: executor.submit(fetch_product_details, link, domains) for link in chosen}
+        for link, future in futures.items():
+            detail = future.result()
+            for row in chosen[link]:
+                check = {"title": detail.get("_product_title", row["title"])}
+                if detail.get("_product_brand"):
+                    check["brand"] = detail["_product_brand"]
+                if detail.get("_detail_status") == "verified_product" and not matches_brand(check, check["title"], requested):
+                    row["_detail_status"] = "product_brand_mismatch"
+                    row["_product_mismatch"] = True
+                else:
+                    row.update(detail)
+    for queue in queues:
+        for _, related in queue:
+            for row in related:
+                row["_detail_status"] = "detail_budget_exceeded"
+    return rows
+
+
+def consumer_rejection_reason(row):
+    seller = " ".join(brand_words(str(row.get("source") or "")))
+    metadata = " ".join(str(row.get(f) or "") for f in (
+        "source", "title", "price", "snippet", "extensions", "tag", "badge", "details_and_offers", "seller", "seller_name", "offers", "_product_details"))
+    if seller in BUSINESS_SELLERS:
+        return "blocked_seller"
+    if BUSINESS_ONLY.search(metadata) or "amazon business" in metadata.casefold():
+        return "business_only"
+    return "invalid_or_blocked_product_link"
 
 
 def search_price_offers(brand, language, location, country, *, refresh=False, postal_code=None, preferences=None):
@@ -573,50 +655,75 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     if not key:
         raise HTTPException(503, "Shopping search is not configured")
     location = country_location(country)
+    diagnostics = {"version": 1, "country": country, "queries": [], "candidates": []}
     rows = combined_shopping_results(
-        brand, language, location, country, key, refresh=refresh,
+        brand, language, location, country, key, refresh=refresh, diagnostics=diagnostics,
     )
     requested_brand = brand_words(brand)
+    rows = enrich_product_rows(rows, requested_brand, country)
 
     offers = []
     seen_links = set()
     for row in rows:
-        if not isinstance(row, dict) or row.get("second_hand_condition"):
+        entry = {"decision": "rejected"}
+        diagnostics["candidates"].append(entry)
+        if not isinstance(row, dict):
+            entry["reason"] = "invalid_result"
             continue
-        amount = row.get("extracted_price")
-        price = row.get("price")
-        title = row.get("title")
+        entry.update(source=row.get("_search_source"), retailer=row.get("source"),
+                     title=str(row.get("title") or "")[:500], url=str(row.get("link") or row.get("product_link") or "")[:2048],
+                     detail_status=row.get("_detail_status"))
+        amount, price, title = row.get("extracted_price"), row.get("price"), row.get("title")
         consumer = consumer_offer(row)
-        if (
-            not isinstance(amount, (int, float))
-            or isinstance(amount, bool)
-            or not isfinite(amount)
-            or amount <= 0
-            or consumer is None
-            or not isinstance(price, str)
-            or not isinstance(title, str)
-            or MULTIPACK.search(title)
-            or not matches_brand(row, title, requested_brand)
-            or conflicts_with_country(row, country)
-            or amazon_country_conflict(row, country)
-        ):
+        reason = None
+        if row.get("second_hand_condition"):
+            reason = "second_hand"
+        elif row.get("_product_mismatch"):
+            reason = "product_brand_mismatch"
+        elif row.get("_out_of_stock"):
+            reason = "out_of_stock"
+        elif not isinstance(title, str):
+            reason = "missing_title"
+        elif MULTIPACK.search(title) or MULTIPACK.search(str(row.get("_product_title") or "")):
+            reason = "multipack"
+        elif not matches_brand(row, title, requested_brand):
+            reason = "brand_mismatch"
+        elif consumer is None:
+            reason = consumer_rejection_reason(row)
+        elif conflicts_with_country(row, country) or amazon_country_conflict(row, country):
+            reason = "country_conflict"
+        elif (not isinstance(amount, (int, float)) or isinstance(amount, bool)
+              or not isfinite(amount) or amount <= 0 or not isinstance(price, str)):
+            reason = "missing_or_invalid_pack_price"
+        counts, evidence_source = wash_evidence(row)
+        entry.update(wash_counts=sorted(counts), listed_price=price, price_source=row.get("_price_source"))
+        if reason is None and len(counts) != 1:
+            reason = "missing_wash_count" if not counts else "ambiguous_wash_count"
+        if reason:
+            entry["reason"] = reason
             continue
         retailer, link = consumer
+        entry["url"] = link
         identity = offer_identity(link)
         if identity in seen_links:
+            entry["reason"] = "duplicate"
             continue
-        counts = set(WASH_COUNT.findall(title))
         currency = re.sub(r"[\d.,\s]", "", price)
         currency = {"EUR": "€", "GBP": "£", "USD": "US$"}.get(currency, currency)
-        if len(counts) != 1 or not currency:
+        if not currency:
+            entry["reason"] = "missing_currency"
             continue
-        washes = int(counts.pop())
+        washes = counts.pop()
         seen_links.add(identity)
+        entry.update(decision="eligible", reason=None, wash_count=washes, wash_count_source=evidence_source)
         offers.append({
             "title": title, "retailer": retailer, "listed_price": price,
             "wash_count": washes, "currency": currency, "url": link,
             "price_per_wash": Decimal(str(amount)) / washes,
+            "wash_count_source": evidence_source, "evidence_url": link,
+            "price_source": row.get("_price_source", "shopping_result"),
             "outlet_url": outlet_homepage(retailer, country, (row.get("link"), row.get("product_link"))),
+            "_trace_index": len(diagnostics["candidates"]) - 1,
         })
 
     # Price ranking is meaningful only within a common currency.
@@ -629,6 +736,7 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
             )))),
             offer["price_per_wash"],
         )
+    eligible = offers
     ranked = sorted((o for o in offers if o["currency"] == currency), key=rank)
     # First reserve the best eligible offer from Amazon and every local major
     # outlet. A fixed five-result limit would hide chains in larger markets.
@@ -656,10 +764,23 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
         extra_count += 1
         if extra_count == 5:
             break
+    diagnostics["comparison_currency"] = currency
+    selected = {o["_trace_index"] for o in offers}
+    for offer in eligible:
+        entry = diagnostics["candidates"][offer["_trace_index"]]
+        if offer["_trace_index"] in selected:
+            entry.update(decision="selected", reason=None)
+        elif offer["currency"] != currency:
+            entry.update(decision="rejected", reason="comparison_currency")
+        else:
+            outlet = offer_outlet_key(offer, country)
+            limit = 1 if outlet == "amazon" else 2
+            entry.update(decision="rejected", reason="outlet_limit" if outlet_counts.get(outlet, 0) >= limit else "result_limit")
     for offer in offers:
+        offer.pop("_trace_index", None)
         offer["price_per_wash"] = float(round(offer["price_per_wash"], 4))
         offer["preference_score"] = (preferences or {}).get(" ".join(brand_words(offer["retailer"] or "")), 0)
-    result = {"location": location, "reference_brand": brand, "reference_volume_l": 1.5, "country": country, "language": language, "offers": offers}
+    result = {"location": location, "reference_brand": brand, "reference_volume_l": 1.5, "country": country, "language": language, "offers": offers, "diagnostics": diagnostics}
     return result
 
 
@@ -693,6 +814,13 @@ def summarize_price_offers(result, language, country):
     brand = result["reference_brand"]
     location = country_location(country)
     offers = resolve_outlet_sites(result["offers"], country, language, location)
+    if "diagnostics" in result:
+        retained = {o["url"] for o in offers}
+        trace = {**result["diagnostics"], "candidates": [dict(c) for c in result["diagnostics"]["candidates"]]}
+        for candidate in trace["candidates"]:
+            if candidate["decision"] == "selected" and candidate["url"] not in retained:
+                candidate.update(decision="rejected", reason="official_outlet_url_unresolved")
+        result = {**result, "diagnostics": trace}
     result = {**result, "offers": offers, "language": language, "location": location,
               "language_policy_version": PILOT_LANGUAGE_POLICY_VERSION}
     if not offers:

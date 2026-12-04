@@ -17,6 +17,11 @@ def offer(source="Carrefour", price=10, link="https://www.carrefour.fr/item"):
 
 
 class AmazonSearchTests(unittest.TestCase):
+    def setUp(self):
+        sites = patch('pilot_oracle.retailer_site_results', return_value=[])
+        sites.start()
+        self.addCleanup(sites.stop)
+
     def search(self, general, amazon, **kwargs):
         with patch.dict(os.environ, {"SERPAPI_API_KEY":"test-key"}), \
                 patch("pilot_oracle.shopping_results", return_value=general), \
@@ -66,6 +71,7 @@ class AmazonSearchTests(unittest.TestCase):
             barrier.wait(timeout=3)
             return []
         with patch("pilot_oracle.shopping_results", side_effect=general), \
+                patch("pilot_oracle.retailer_site_results", side_effect=general), \
                 patch("pilot_oracle.amazon_results", side_effect=amazon):
             rows = pilot_oracle.combined_shopping_results("Ariel","fr","Amiens","fr","key")
             self.assertEqual(len(rows), 1 + len(pilot_oracle.RETAIL_CHAINS["fr"]))
@@ -74,7 +80,7 @@ class AmazonSearchTests(unittest.TestCase):
             other = "amazon_results" if failed=="shopping_results" else "shopping_results"
             with patch("pilot_oracle."+failed, side_effect=error), \
                     patch("pilot_oracle."+other, return_value=[offer()]):
-                expected = 1 if failed == "shopping_results" else 1 + len(pilot_oracle.RETAIL_CHAINS["fr"])
+                expected = 1
                 self.assertEqual(len(pilot_oracle.combined_shopping_results("Ariel","fr","Amiens","fr","key")), expected)
 
     def test_uses_local_amazon_engine_and_delivery_parameters(self):

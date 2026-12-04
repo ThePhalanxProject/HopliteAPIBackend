@@ -10,6 +10,11 @@ from test_retailer_diversity import offer
 
 
 class CountryOnlyPriceTests(unittest.TestCase):
+    def setUp(self):
+        sites = patch('pilot_oracle.retailer_site_results', return_value=[])
+        sites.start()
+        self.addCleanup(sites.stop)
+
     def test_request_can_omit_city_and_accept_legacy_postcode(self):
         request = pilot_oracle.PriceSearch(brand='Dash', country='FR')
         self.assertEqual(request.country, 'fr')

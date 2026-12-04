@@ -81,8 +81,8 @@ country from Primio, for example
 `{"brand":"Ariel","country":"fr"}`.
 Country is a two-letter country code. The participant's saved message language
 applies to every authenticated request. The search covers any
-pack size of the selected liquid laundry detergent brand. Eligible offers must
-state a wash count in the title. Ranking uses
+pack size of the selected liquid laundry detergent brand. Eligible offers need an explicit wash count in the title, indexed product
+details, or verified official product details. Counts are never inferred from litres. Ranking uses
 listed item price per wash, excluding delivery. Mixed currencies are not compared.
 
 Set `SERPAPI_API_KEY` for shopping. The API localizes shopping results using only
@@ -295,6 +295,84 @@ and run `python -m unittest discover -s tests -v`. Tests use a temporary SQLite
 database and do not connect to the deployed database.
 
 
+### Retailer discovery corrections and price-search tracing
+
+France's list includes Monoprix, alongside E.Leclerc, Carrefour, Intermarché,
+Auchan, Super U and Lidl. Every French target has a configured official website.
+These targets use SerpApi's Google organic search with a `site:` restriction
+(for example `Dash lessive liquide site:carrefour.fr` and `site:monoprix.fr`),
+then validate that returned URLs belong to that retailer's domain. E.Leclerc
+targets include both `e.leclerc` and `leclercdrive.fr`, grouped as one outlet. Only the
+actual official-domain result is attributed to the retailer. Product URLs are
+preferred over category pages, with at most three candidate pages per retailer.
+Markets without configured official domains retain the keyword Shopping
+fallback, identified explicitly in the trace as `google_shopping_keyword_fallback`.
+The general Shopping and dedicated Amazon lookups remain in parallel.
+
+Brand matching accepts the complete brand token sequence anywhere in the title,
+including after descriptive French words. Explicit contradictory brand metadata,
+substrings such as Dashcam, and alternative/compatible product wording still fail.
+Wash counts support `44 lavages`, `x44 Lavages`, and explicit product properties
+such as `Nombre de lavages: 44`. Indexed snippets/descriptions/extensions and
+product-specific official-page JSON-LD/technical labels may supply evidence.
+Conflicting counts are rejected; volume is never converted into an assumed count.
+
+If a candidate lacks a price or wash count, the backend may fetch its configured
+official product page. It reads product-specific JSON-LD or product metadata,
+excluding unrelated recommendation products and price ranges. Page redirects
+must stay within configured official domains. At most sixteen unique detail
+URLs are fetched, shared across duplicate candidates and allocated across
+retailers, with eight workers and a five-second connect/eight-second read timeout.
+Blocked pages, unavailable details, missing pack prices and missing or ambiguous
+wash counts remain omissions. Prices requiring a store selection are not invented.
+Product-page price and wash evidence is recorded alongside selected offers.
+
+Results include a machine-readable `diagnostics` object, persisted in
+`pilot_price_searches.result`. It contains exact queries, source status, raw and
+candidate counts, rejected off-domain links, and candidate decisions/reasons.
+Reasons distinguish brand mismatch, business-only offers, multipacks, country
+conflicts, missing pack prices, missing/ambiguous wash counts, duplicates,
+comparison currency, outlet/result limits and unresolved official homepages.
+Detail status records blocked HTTP pages, timeouts and unavailable product data.
+API keys and raw provider error URLs are never stored. Failed searches retain
+query diagnostics in both synchronous and progressive modes. Kimi receives only
+the selected offers; Primio should continue displaying only its message.
+New traces are available after a fresh price request, without a schema migration.
+
+To inspect the latest search's provider queries in PostgreSQL:
+
+```sql
+WITH latest AS (
+    SELECT result FROM pilot_price_searches ORDER BY created_at DESC LIMIT 1
+)
+SELECT q->>'source' AS source, q->>'query' AS query,
+       q->>'status' AS status, q->>'raw_count' AS raw_count,
+       q->>'candidate_count' AS candidate_count
+FROM latest
+CROSS JOIN LATERAL jsonb_array_elements(
+    COALESCE(result::jsonb #> '{diagnostics,queries}', '[]'::jsonb)
+) q;
+```
+
+To see each candidate's rejection reason in that search:
+
+```sql
+WITH latest AS (
+    SELECT result FROM pilot_price_searches ORDER BY created_at DESC LIMIT 1
+)
+SELECT c->>'retailer' AS retailer, c->>'title' AS title,
+       c->>'decision' AS decision, c->>'reason' AS reason,
+       c->>'detail_status' AS detail_status, c->>'wash_counts' AS wash_counts
+FROM latest
+CROSS JOIN LATERAL jsonb_array_elements(
+    COALESCE(result::jsonb #> '{diagnostics,candidates}', '[]'::jsonb)
+) c;
+```
+
+Implementation references:
+https://serpapi.com/organic-results
+https://serpapi.com/shopping-results
+
 ### Account language in Primio
 
 The supported account languages are `en` and `fr`. On language selection,
@@ -399,9 +477,9 @@ Every new price search and explicit price refresh uses the configured major
 retailer list for the supplied country. The Kimi retailer-discovery step has
 been removed. The backend runs the general Shopping lookup, a dedicated Amazon
 lookup and one targeted Shopping query per configured country retailer in
-parallel, with at most eight workers and an eight-second provider timeout.
+parallel, with at most ten workers and a 15-second provider read timeout (five-second connect timeout).
 For France, targets remain E.Leclerc, Carrefour, Intermarché, Auchan, Super U
-and Lidl. Each retailer adds one provider lookup; France attempts eight total.
+Lidl and Monoprix. Each retailer adds one provider lookup; France attempts nine total.
 Failed sources do not discard successful ones; the product search fails only
 when every source fails.
 

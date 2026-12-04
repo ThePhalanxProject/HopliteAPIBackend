@@ -10,37 +10,49 @@ from test_retailer_diversity import offer
 
 
 class MajorRetailerCoverageTests(unittest.TestCase):
+    def setUp(self):
+        sites = patch('pilot_oracle.retailer_site_results', return_value=[])
+        sites.start()
+        self.addCleanup(sites.stop)
+
     def test_country_selects_target_queries_with_app_brand_language_and_location(self):
         for country, city in (('fr', 'Amiens'), ('us', 'Boston'), ('ae', 'Dubai'), ('sa', 'Riyadh')):
             for language, words in (('en', 'liquid detergent'), ('fr', 'lessive liquide')):
                 with self.subTest(country=country, language=language):
                     with patch('pilot_oracle.shopping_results', return_value=[]) as shopping, \
+                         patch('pilot_oracle.retailer_site_results', return_value=[]) as sites, \
                          patch('pilot_oracle.amazon_results', return_value=[]) as amazon:
                         pilot_oracle.combined_shopping_results(
                             'Dash', language, city, country, 'key', refresh=True, postal_code='12345')
+                    configured = pilot_oracle.RETAIL_CHAINS[country]
+                    site_chains = [chain for chain in configured if pilot_oracle.retailer_domains(chain, country)]
                     expected = {f'Dash {words}'} | {
-                        f'Dash {words} "{chain}"' for chain in pilot_oracle.RETAIL_CHAINS[country]}
+                        f'Dash {words} "{chain}"' for chain in configured if chain not in site_chains}
                     self.assertEqual({call.args[0] for call in shopping.call_args_list}, expected)
-                    self.assertEqual(shopping.call_count, len(expected))
+                    self.assertEqual(sites.call_count, len(site_chains))
+                    for call in sites.call_args_list:
+                        self.assertIn('site:', call.args[0])
+                        self.assertEqual(call.args[3:6], (pilot_oracle.country_location(country), country, language))
                     for call in shopping.call_args_list:
                         self.assertEqual(call.args[1:], (pilot_oracle.country_location(country), country, language, 'key'))
                         self.assertTrue(call.kwargs['refresh'])
-                    amazon.assert_called_once_with('Dash', language, pilot_oracle.country_location(country), country, 'key',
-                                                   refresh=True)
+                    amazon.assert_called_once_with('Dash', language, pilot_oracle.country_location(country), country, 'key', refresh=True)
 
     def test_targeted_source_can_succeed_when_general_and_amazon_fail(self):
         def shopping(query, *args, **kwargs):
-            if query.endswith('"Carrefour"'):
+            if 'site:carrefour.fr' in query:
                 return [offer('Carrefour', 10, 'carrefour')]
             raise HTTPException(502, 'unavailable')
         with patch.dict(os.environ, {'SERPAPI_API_KEY': 'key'}), \
              patch('pilot_oracle.shopping_results', side_effect=shopping), \
+             patch('pilot_oracle.retailer_site_results', side_effect=shopping), \
              patch('pilot_oracle.amazon_results', side_effect=HTTPException(502, 'unavailable')):
             result = pilot_oracle.search_price_offers('Dash', 'fr', 'Amiens', 'fr')
         self.assertEqual([o['retailer'] for o in result['offers']], ['Carrefour'])
 
     def test_all_sources_failing_still_returns_provider_error(self):
         with patch('pilot_oracle.shopping_results', side_effect=HTTPException(502, 'unavailable')), \
+             patch('pilot_oracle.retailer_site_results', side_effect=HTTPException(502, 'unavailable')), \
              patch('pilot_oracle.amazon_results', side_effect=HTTPException(502, 'unavailable')):
             with self.assertRaises(HTTPException):
                 pilot_oracle.combined_shopping_results('Dash', 'fr', 'Amiens', 'fr', 'key')
@@ -56,7 +68,7 @@ class MajorRetailerCoverageTests(unittest.TestCase):
              patch('pilot_oracle.amazon_results', return_value=amazon):
             result = pilot_oracle.search_price_offers('Dash', 'fr', 'Amiens', 'fr')['offers']
         self.assertEqual(len(result), len(chains) + 1 + 5)
-        self.assertEqual({o['retailer'] for o in result[:7]}, set(chains) | {'Amazon.fr'})
+        self.assertEqual({o['retailer'] for o in result[:len(chains) + 1]}, set(chains) | {'Amazon.fr'})
         counts = Counter(o['retailer'] for o in result)
         self.assertEqual(counts['Amazon.fr'], 1)
         self.assertTrue(all(count <= 2 for count in counts.values()))
@@ -78,9 +90,10 @@ class MajorRetailerCoverageTests(unittest.TestCase):
                  {**offer('Super U', 10, 'wrong-city'), 'delivery': ['Delivery to Germany']},
                  {**offer('E.Leclerc', 10, 'b2b'), 'price': 'EUR 10 ex VAT'}]
         def shopping(query, *args, **kwargs):
-            return rows if query.endswith('"Carrefour"') else []
+            return rows if 'site:carrefour.fr' in query else []
         with patch.dict(os.environ, {'SERPAPI_API_KEY': 'key'}), \
              patch('pilot_oracle.shopping_results', side_effect=shopping), \
+             patch('pilot_oracle.retailer_site_results', side_effect=shopping), \
              patch('pilot_oracle.amazon_results', return_value=[]):
             result = pilot_oracle.search_price_offers('Dash', 'fr', 'Amiens', 'fr')['offers']
         self.assertEqual([o['retailer'] for o in result], ['Carrefour'])

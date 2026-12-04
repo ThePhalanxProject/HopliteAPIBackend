@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 import pycountry
 import requests
 from fastapi import HTTPException
+from pilot_product_evidence import SEARCH_TIMEOUT
 
 AMAZON_MARKETPLACES = {
     "ae": "amazon.ae", "au": "amazon.com.au", "be": "amazon.com.be",
@@ -93,7 +94,7 @@ def amazon_results(brand, language, location, country, key, *, refresh=False, po
     if refresh:
         params["no_cache"] = "true"
     try:
-        response = requests.get("https://serpapi.com/search.json", params=params, timeout=8)
+        response = requests.get("https://serpapi.com/search.json", params=params, timeout=SEARCH_TIMEOUT)
         response.raise_for_status()
         data = response.json()
         rows = data.get("organic_results" if direct else "shopping_results", [])

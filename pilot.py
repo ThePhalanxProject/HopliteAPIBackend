@@ -564,10 +564,21 @@ def search_prices(
 
     scores = preference_scores(db, user_id, query.brand, query.country)
     db.rollback()
-    result = pilot_prices(
-        query.brand, language, query.city, query.country,
-        refresh=query.refresh, postal_code=query.postal_code, preferences=scores,
-    )
+    try:
+        result = pilot_prices(
+            query.brand, language, query.city, query.country,
+            refresh=query.refresh, postal_code=query.postal_code, preferences=scores,
+        )
+    except HTTPException as exc:
+        trace = getattr(exc, "diagnostics", None)
+        if trace:
+            db.add(PilotPriceSearch(
+                id=str(uuid4()), user_id=user_id, created_at=datetime.now(timezone.utc),
+                status="failed", result={"reference_brand": query.brand, "country": query.country,
+                                         "diagnostics": trace},
+            ))
+            db.commit()
+        raise
     search = PilotPriceSearch(
         id=str(uuid4()), user_id=user_id, created_at=datetime.now(timezone.utc),
         status="complete", result=result,
