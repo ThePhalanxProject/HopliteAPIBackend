@@ -339,15 +339,32 @@ such as `Nombre de lavages: 44`. Indexed snippets/descriptions/extensions and
 product-specific official-page JSON-LD/technical labels may supply evidence.
 Conflicting counts are rejected; volume is never converted into an assumed count.
 
-If a candidate lacks a price or wash count, the backend may fetch its configured
+Indexed evidence distinguishes each monetary amount: a pack price is retained
+even when the same result also shows a price per litre. An unambiguous exact pack
+price in an official product snippet or rich result is usable; a unit-only price,
+price range, coupon threshold or loyalty-only price is not promoted to a pack price.
+
+For candidates missing a price or wash count, the backend tries at most eight
+additional official-domain Google lookups, shared across duplicate product URLs
+and allocated fairly across retailers. These requests run in parallel with a
+three-second connect/eight-second read timeout. Only indexed results matching
+the same product reference (such as the GTIN) or exact product URL may fill missing
+fields. Variant/SKU query parameters must match; tracking parameters are ignored.
+Different pack references are never combined. Existing prices are preserved when
+only a wash count is missing, and conflicting evidence remains ambiguous.
+Country-only scope and all brand, consumer, multipack and availability rules apply.
+Candidates already carrying both fields make no additional evidence requests.
+
+If indexed evidence is still incomplete, the backend may fetch the configured
 official product page. It reads product-specific JSON-LD or product metadata,
 excluding unrelated recommendation products and price ranges. Page redirects
-must stay within configured official domains. At most sixteen unique detail
-URLs are fetched, shared across duplicate candidates and allocated across
-retailers, with eight workers and a five-second connect/eight-second read timeout.
-Blocked pages, unavailable details, missing pack prices and missing or ambiguous
-wash counts remain omissions. Prices requiring a store selection are not invented.
-Product-page price and wash evidence is recorded alongside selected offers.
+must stay within that retailer's configured official domains. At most sixteen
+unique detail URLs are fetched with eight workers and a five-second connect/
+eight-second read timeout. A blocked page no longer prevents inclusion when
+same-product indexed evidence already supplies both fields. Missing or ambiguous
+fields remain omissions, and prices requiring a store selection are not invented.
+Indexed prices can lag a retailer's current store price; the outlet checkout
+remains authoritative. Price and wash evidence sources accompany selected offers.
 
 Results include a machine-readable `diagnostics` object, persisted in
 `pilot_price_searches.result`. It contains exact queries, source status, raw and
@@ -356,6 +373,9 @@ Reasons distinguish brand mismatch, business-only offers, multipacks, country
 conflicts, missing pack prices, missing/ambiguous wash counts, duplicates,
 comparison currency, outlet/result limits and unresolved official homepages.
 Detail status records blocked HTTP pages, timeouts and unavailable product data.
+`diagnostics.evidence_lookups` records the targeted query, matched product reference,
+evidence URLs, retrieval time, price candidates and wash counts, or a safe failure
+code. Each candidate also includes its indexed lookup status and evidence URLs.
 Provider query errors additionally distinguish `timeout`, `rate_limited`,
 `quota_exhausted`, `authentication`, `authentication_or_access_denied`,
 `network_error`, `upstream_http_error` and invalid/provider responses. When known,
@@ -393,6 +413,22 @@ FROM latest
 CROSS JOIN LATERAL jsonb_array_elements(
     COALESCE(result::jsonb #> '{diagnostics,candidates}', '[]'::jsonb)
 ) c;
+```
+
+To inspect exact-product indexed recovery in the latest search:
+
+```sql
+WITH latest AS (
+    SELECT result FROM pilot_price_searches ORDER BY created_at DESC LIMIT 1
+)
+SELECT e->>'retailer' AS retailer, e->>'status' AS status,
+       e->>'product_reference' AS product_reference, e->>'query' AS query,
+       e->'price_candidates' AS prices, e->'wash_counts' AS washes,
+       e->'evidence_urls' AS evidence_urls, e->>'error' AS error
+FROM latest
+CROSS JOIN LATERAL jsonb_array_elements(
+    COALESCE(result::jsonb #> '{diagnostics,evidence_lookups}', '[]'::jsonb)
+) e;
 ```
 
 Implementation references:
@@ -505,7 +541,9 @@ been removed. The backend runs the general Shopping lookup, a dedicated Amazon
 lookup and one targeted Shopping query per configured country retailer in
 parallel, with at most ten workers and a 15-second provider read timeout (five-second connect timeout).
 For France, targets remain E.Leclerc, Carrefour, Intermarché, Auchan, Super U
-Lidl and Monoprix. Each retailer adds one provider lookup; France attempts nine total.
+Lidl and Monoprix. Each retailer adds one discovery lookup; France attempts nine
+initial discovery requests. Up to eight additional exact-product evidence lookups
+may run only for incomplete candidates, as described above.
 Failed sources do not discard successful ones; the product search fails only
 when every source fails.
 

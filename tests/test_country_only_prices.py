@@ -11,6 +11,9 @@ from test_retailer_diversity import offer
 
 class CountryOnlyPriceTests(unittest.TestCase):
     def setUp(self):
+        indexed = patch('pilot_oracle.lookup_indexed_product', return_value={'_indexed_lookup': {'status': 'no_matching_product'}})
+        indexed.start()
+        self.addCleanup(indexed.stop)
         sites = patch('pilot_oracle.retailer_site_results', return_value=[])
         sites.start()
         self.addCleanup(sites.stop)

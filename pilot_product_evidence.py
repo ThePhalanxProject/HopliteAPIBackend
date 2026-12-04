@@ -4,6 +4,7 @@ import re
 from html.parser import HTMLParser
 from math import isfinite
 from urllib.parse import unquote, urljoin, urlsplit
+from datetime import datetime, timezone
 
 import requests
 from fastapi import HTTPException
@@ -66,10 +67,14 @@ def provider_failure(cause, message):
 
 def wash_evidence(row):
     counts, sources = set(), []
-    for source, value in [('title', row.get('title')), ('product_details', row.get('_product_details')),
-                          ('search_details', row.get('snippet')), ('search_details', row.get('description')),
-                          ('search_details', row.get('extensions'))]:
-        text = ' '.join(map(str, value)) if isinstance(value, list) else value if isinstance(value, str) else ''
+    rich = row.get("rich_snippet")
+    blocks = rich.values() if isinstance(rich, dict) else ()
+    rich_text = [block.get("extensions", []) for block in blocks if isinstance(block, dict)]
+    for source, value in [("title", row.get("title")), ("product_details", row.get("_product_details")),
+                          ("indexed_product_lookup", row.get("_indexed_details")),
+                          ("search_details", row.get("snippet")), ("search_details", row.get("description")),
+                          ("search_details", row.get("extensions")), ("search_details", rich_text)]:
+        text = " ".join(text_values(value))
         found = {int(n) for n in WASH_COUNT.findall(text) + WASH_LABEL.findall(text)}
         counts.update(found)
         if found:
@@ -109,6 +114,171 @@ def exact_price(value, currency=None):
     return {'price': f'{code} {amount:.2f}', 'extracted_price': amount}
 
 
+
+CURRENCY_TOKEN = r'(?:EUR|USD|GBP|AED|SAR|EGP|ZAR|CAD|AUD|CHF|US\$|€|\$|£)'
+NUMBER_TOKEN = r'[0-9]+(?:\s*[.,]\s*[0-9]{1,2})?'
+MONEY = re.compile(r'(?<![\w\d.,])(?:' + CURRENCY_TOKEN + r'\s*' + NUMBER_TOKEN + r'|' + NUMBER_TOKEN + r'\s*' + CURRENCY_TOKEN + r')(?![\w\d])', re.I)
+UNIT_SUFFIX = re.compile(r'^\s*(?:/|par\b|per\b)\s*(?:l(?:itre|iter)?s?|kg|kilos?|washes?|lavages?|loads?)\b', re.I)
+UNIT_PREFIX = re.compile(r'(?:prix au|price per|par|per)\s+(?:litre|liter|kg|kilo|wash|lavage)s?\s*[:=]?\s*$', re.I)
+EXCLUDED_PREFIX = re.compile(r'(?:au lieu de|old price|was|save|économisez|economisez|à partir de|a partir de|starting at|from|dès|des|coupon)\s*[:=]?\s*$', re.I)
+EXCLUDED_SUFFIX = re.compile(r'^\s*(?:offerts?|d[’\']achats?|minimum|de remise|de réduction|de reduction|sur le [2-9])\b', re.I)
+MEMBERSHIP = re.compile(r'\b(?:avec (?:la )?carte|prix (?:carte|adhérent|adherent)|members? only|clubcard|loyalty card)\b', re.I)
+
+
+def text_values(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from text_values(item)
+
+
+def text_prices(value, *, excluded=None):
+    packs, units = {}, set()
+    for raw in text_values(value):
+        text = re.sub(r'<[^>]+>', ' ', raw).replace('\u00a0', ' ').replace('\u202f', ' ')
+        for match in MONEY.finditer(text):
+            token = re.sub(r'\s+', '', match.group(0))
+            # Currency codes are normalized without changing decimal punctuation.
+            token = re.sub(r'(?i)eur|usd|gbp|aed|sar|egp|zar|cad|aud|chf', lambda m: m.group(0).upper(), token)
+            price = exact_price(token)
+            if price is None:
+                continue
+            key = price['price']
+            prefix, suffix = text[max(0, match.start() - 45):match.start()], text[match.end():match.end() + 45]
+            if UNIT_SUFFIX.search(suffix) or UNIT_PREFIX.search(prefix):
+                units.add(key)
+                continue
+            range_after = re.match(r'^\s*(?:-|–|—|à|to)\s*(?:' + CURRENCY_TOKEN + r'\s*)?' + NUMBER_TOKEN + r'\s*(%)?', suffix, re.I)
+            range_before = re.search(r'(?:\d\s*' + CURRENCY_TOKEN + r'?\s*[-–—]|\bto)\s*$', prefix, re.I)
+            if (EXCLUDED_PREFIX.search(prefix) or EXCLUDED_SUFFIX.search(suffix)
+                    or MEMBERSHIP.search(prefix + ' ' + match.group(0) + ' ' + suffix)
+                    or (range_after and not range_after.group(1)) or range_before):
+                if excluded is not None:
+                    excluded.add(key)
+                continue
+            packs[key] = price
+    return packs, units
+
+
+def product_url(link):
+    try:
+        return bool(re.search(r'/(?:p|products?|produits?|fp)/[^/]+|/pr-[^/]+', urlsplit(link).path, re.I))
+    except (TypeError, ValueError):
+        return False
+
+
+def indexed_row_evidence(row, *, allow_text=True):
+    packs, direct = {}, set()
+    row_excluded = set()
+    row_packs, row_units = text_prices(
+        [row.get('snippet'), row.get('description'), row.get('extensions')], excluded=row_excluded)
+    rich = row.get('rich_snippet')
+    if isinstance(rich, dict):
+        for block in rich.values():
+            if not isinstance(block, dict):
+                continue
+            detected = block.get('detected_extensions')
+            if isinstance(detected, dict) and any(k in detected for k in ('price_from', 'price_to')):
+                continue
+            excluded = set()
+            block_packs, units = text_prices(block.get('extensions', []), excluded=excluded)
+            if allow_text:
+                packs.update(block_packs)
+            if not isinstance(detected, dict):
+                continue
+            price = exact_price(detected.get('price'), detected.get('currency'))
+            if price and (price['price'] in block_packs or price['price'] in row_packs
+                          or price['price'] not in units | row_units | excluded | row_excluded):
+                packs[price['price']] = price
+                direct.add(price['price'])
+    if allow_text:
+        packs.update(row_packs)
+    if len(packs) == 1:
+        key, price = next(iter(packs.items()))
+        return {**price, '_price_source': 'official_search_details' if key in direct else 'official_indexed_text'}
+    return {'_indexed_price_status': 'ambiguous' if packs else 'missing'}
+
+
+def product_reference(link):
+    path = unquote(urlsplit(link).path)
+    identifiers = re.findall(r'(?<!\d)\d{8,14}(?!\d)', path)
+    if identifiers:
+        return identifiers[-1]
+    match = re.search(r'\b(?:MPX_\d+|pr-[A-Za-z]?\d+)\b', path, re.I)
+    return match.group(0).casefold() if match else None
+
+
+def same_product(link, target, domains):
+    if not official_url(link, domains):
+        return False
+    candidate, wanted = urlsplit(link), urlsplit(target)
+    # Variant/SKU query parameters are part of identity; tracking parameters are not.
+    from urllib.parse import parse_qsl
+    variant_keys = {'sku', 'skuid', 'variant', 'variantid', 'product_id', 'pid'}
+    variants = lambda u: sorted((k.casefold(), v) for k, v in parse_qsl(u.query) if k.casefold() in variant_keys)
+    if variants(candidate) != variants(wanted):
+        return False
+    ref = product_reference(target)
+    if ref:
+        return product_reference(link) == ref
+    return (candidate.hostname or '').removeprefix('www.') == (wanted.hostname or '').removeprefix('www.') and unquote(candidate.path).rstrip('/') == unquote(wanted.path).rstrip('/')
+
+
+def lookup_indexed_product(url, domains, title, country, language, key, *, need_price, need_washes, location, candidate_filter=None, refresh=False):
+    """One official-domain query, accepting only the same reference or exact URL."""
+    clean_title = ' '.join(re.sub(r'[^\w .&’\'-]', ' ', title).split())[:140]
+    hint = '(lavages OR washes)' if need_washes and not need_price else '(prix OR price)' if need_price and not need_washes else '(prix OR price OR lavages OR washes)'
+    query = f'{clean_title} site:{domains[0]} {hint}'
+    audit = {'status': 'searching', 'query': query, 'product_reference': product_reference(url), 'evidence_urls': []}
+    out = {'_indexed_lookup': audit}
+    if not product_url(url):
+        audit['status'] = 'not_product_url'
+        return out
+    params = {'engine': 'google', 'q': query, 'gl': country, 'hl': language, 'location': location, 'num': 10, 'api_key': key}
+    if refresh:
+        params['no_cache'] = 'true'
+    try:
+        response = requests.get('https://serpapi.com/search.json', params=params, timeout=(3, 8))
+        response.raise_for_status()
+        rows = provider_results(response.json(), 'organic_results')
+    except (requests.RequestException, ValueError, AttributeError) as exc:
+        error = provider_failure(exc, 'Indexed product lookup is unavailable')
+        audit.update(status='failed', error=error.provider_error, upstream_status=error.provider_status)
+        return out
+    audit['raw_count'] = len(rows)
+    prices, counts, texts, titles = {}, set(), [], []
+    for row in rows:
+        if not isinstance(row, dict) or not same_product(row.get('link'), url, domains):
+            continue
+        if candidate_filter is not None and not candidate_filter(row):
+            continue
+        audit['evidence_urls'].append(row['link'])
+        evidence = indexed_row_evidence(row)
+        if evidence.get('price'):
+            prices[evidence['price']] = evidence
+        row_counts, _ = wash_evidence(row)
+        counts.update(row_counts)
+        rich = row.get('rich_snippet')
+        rich_text = [block.get('extensions', []) for block in rich.values() if isinstance(block, dict)] if isinstance(rich, dict) else []
+        texts.extend(text_values([row.get('title'), row.get('snippet'), row.get('description'), row.get('extensions'), rich_text]))
+        titles.append(str(row.get('title') or ''))
+    audit.update(status='matched' if audit['evidence_urls'] else 'no_matching_product',
+                 wash_counts=sorted(counts), price_candidates=sorted(prices),
+                 retrieved_at=datetime.now(timezone.utc).isoformat())
+    if audit['evidence_urls']:
+        out['_indexed_details'] = ' '.join(texts)
+        out['_indexed_title'] = ' '.join(titles)
+        if re.search(r'\b(?:out of stock|produit indisponible|currently unavailable)\b', out['_indexed_details'], re.I):
+            out['_out_of_stock'] = True
+        if need_price and len(prices) == 1:
+            out.update(next(iter(prices.values())))
+            out['_price_source'] = 'official_indexed_product'
+        if len(prices) > 1:
+            audit['price_status'] = 'ambiguous'
+    return out
+
+
 def retailer_site_results(query, retailer, domains, location, country, language, key, *, refresh=False, diagnostics=None, candidate_filter=None):
     params = {'engine': 'google', 'q': query, 'location': location, 'gl': country, 'hl': language, 'api_key': key, 'num': 10}
     if refresh:
@@ -139,18 +309,7 @@ def retailer_site_results(query, retailer, domains, location, country, language,
                     'title': str(row.get('title') or '')[:500], 'reason': 'brand_mismatch'})
             continue
         candidate = {**row, 'source': retailer, 'product_link': link, '_official_domains': list(domains)}
-        prices = []
-        rich = row.get('rich_snippet')
-        if isinstance(rich, dict):
-            for block in rich.values():
-                detected = block.get('detected_extensions') if isinstance(block, dict) else None
-                if (isinstance(detected, dict) and not any(k in detected for k in ('price_from', 'price_to'))
-                        and not UNIT_PRICE.search(json.dumps(block, ensure_ascii=False))
-                        and (p := exact_price(detected.get('price'), detected.get('currency')))):
-                    prices.append(p)
-        if prices and len({(p['price'], p['extracted_price']) for p in prices}) == 1:
-            candidate.update(prices[0])
-            candidate['_price_source'] = 'official_search_details'
+        candidate.update(indexed_row_evidence(row, allow_text=product_url(link)))
         result.append(candidate)
         # A maximum of three candidate product pages per retailer bounds work.
         if len(result) == 3:

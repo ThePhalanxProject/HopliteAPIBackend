@@ -16,6 +16,11 @@ from test_retailer_diversity import offer
 
 
 class PriceDisplayOrderTests(unittest.TestCase):
+    def setUp(self):
+        indexed = patch('pilot_oracle.lookup_indexed_product', return_value={'_indexed_lookup': {'status': 'no_matching_product'}})
+        indexed.start()
+        self.addCleanup(indexed.stop)
+
     def search(self):
         rows = [offer('Carrefour', 10, 'first'), offer('Carrefour', 11, 'second'),
                 offer('Auchan', 10.5, 'auchan'), offer('Local Shop', 5, 'local')]

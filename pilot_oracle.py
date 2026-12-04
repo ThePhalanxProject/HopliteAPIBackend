@@ -16,7 +16,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from agent import AgentError, PILOT_LANGUAGE_POLICY_VERSION, call_hoplite_agent
-from pilot_product_evidence import SEARCH_TIMEOUT, WASH_COUNT, wash_evidence, official_url, retailer_site_results, fetch_product_details, provider_results, provider_failure
+from pilot_product_evidence import SEARCH_TIMEOUT, WASH_COUNT, wash_evidence, official_url, retailer_site_results, fetch_product_details, lookup_indexed_product, provider_results, provider_failure
 from pilot_amazon import AMAZON_MARKETPLACES, DIRECT_AMAZON_DOMAINS, country_location, detergent_query, amazon_domain, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
 
 logger = logging.getLogger(__name__)
@@ -125,7 +125,7 @@ def stock_message(
     )
 
 
-MULTIPACK = re.compile(r"\b(?:lot de|pack of|multipack|[2-9]\s*[x×])\b", re.IGNORECASE)
+MULTIPACK = re.compile(r"\b(?:lot de|pack of|multipack)\b|\b[2-9]\s*[x×](?=\s|\d|$)|\b(?:les?\s+)?[2-9]\s+(?:bidons|bouteilles|flacons|packs?|bottles)\b", re.IGNORECASE)
 
 
 def shopping_results(query, location, country, language, key, *, refresh=False):
@@ -201,7 +201,7 @@ def consumer_offer(row):
 
     metadata = " ".join(
         str(row.get(field) or "")
-        for field in ("source", "title", "price", "snippet", "extensions", "tag", "badge", "details_and_offers", "seller", "seller_name", "offers", "_product_details")
+        for field in ("source", "title", "price", "snippet", "extensions", "tag", "badge", "details_and_offers", "seller", "seller_name", "offers", "_product_details", "_indexed_details")
     )
     if BUSINESS_ONLY.search(metadata) or "amazon business" in metadata.casefold():
         return None
@@ -602,7 +602,7 @@ def combined_shopping_results(brand, language, location, country, key, *, refres
     return rows
 
 
-def enrich_product_rows(rows, requested, country):
+def enrich_product_rows(rows, requested, country, *, language="en", key=None, refresh=False, diagnostics=None):
     # Only configured official domains are fetched; redirects stay on those domains.
     domains = tuple({domain for chain in RETAIL_CHAINS.get(country, ())
                      for domain in retailer_domains(chain, country)})
@@ -631,8 +631,47 @@ def enrich_product_rows(rows, requested, country):
             if queue and len(chosen) < 16:
                 link, related = queue.pop(0)
                 chosen.setdefault(link, []).extend(related)
+    def needs_data(row):
+        amount = row.get("extracted_price")
+        has_price = isinstance(amount, (int, float)) and not isinstance(amount, bool) and isfinite(amount) and amount > 0
+        return not has_price, not bool(wash_evidence(row)[0])
+    def owner_domains(link):
+        return tuple(d for d in domains if official_url(link, (d,)))
+    def indexed_candidate(candidate):
+        return (isinstance(candidate.get("title"), str)
+                and matches_brand(candidate, candidate["title"], requested)
+                and not conflicts_with_country(candidate, country))
+    if key and chosen:
+        # Query each exact product once, fairly across retailer targets, before
+        # depending on page access. Keep the existing price if only the count is missing.
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            lookups = {}
+            for link in list(chosen)[:8]:
+                row = chosen[link][0]
+                need_price, need_washes = needs_data(row)
+                lookups[link] = executor.submit(
+                    lookup_indexed_product, link, owner_domains(link), row["title"], country, language, key,
+                    need_price=need_price, need_washes=need_washes, location=country_location(country),
+                    candidate_filter=indexed_candidate, refresh=refresh,
+                )
+            for link, future in lookups.items():
+                evidence = future.result()
+                if diagnostics is not None:
+                    diagnostics.setdefault("evidence_lookups", []).append({
+                        "retailer": chosen[link][0].get("source"), "url": link,
+                        **evidence.get("_indexed_lookup", {}),
+                    })
+                for row in chosen[link]:
+                    need_price, _ = needs_data(row)
+                    row.update({k: v for k, v in evidence.items() if k not in ("price", "extracted_price", "_price_source")})
+                    if need_price and evidence.get("price"):
+                        row.update({k: evidence[k] for k in ("price", "extracted_price", "_price_source")})
+                    if not any(needs_data(row)):
+                        row["_detail_status"] = "indexed_evidence_complete"
     with ThreadPoolExecutor(max_workers=8) as executor:
-        futures = {link: executor.submit(fetch_product_details, link, domains) for link in chosen}
+        futures = {link: executor.submit(fetch_product_details, link, owner_domains(link)) for link in chosen
+                   if any(any(needs_data(row)) for row in chosen[link])
+                   and not all(row.get("_out_of_stock") for row in chosen[link])}
         for link, future in futures.items():
             detail = future.result()
             for row in chosen[link]:
@@ -654,7 +693,7 @@ def enrich_product_rows(rows, requested, country):
 def consumer_rejection_reason(row):
     seller = " ".join(brand_words(str(row.get("source") or "")))
     metadata = " ".join(str(row.get(f) or "") for f in (
-        "source", "title", "price", "snippet", "extensions", "tag", "badge", "details_and_offers", "seller", "seller_name", "offers", "_product_details"))
+        "source", "title", "price", "snippet", "extensions", "tag", "badge", "details_and_offers", "seller", "seller_name", "offers", "_product_details", "_indexed_details"))
     if seller in BUSINESS_SELLERS:
         return "blocked_seller"
     if BUSINESS_ONLY.search(metadata) or "amazon business" in metadata.casefold():
@@ -672,12 +711,13 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     if not key:
         raise HTTPException(503, "Shopping search is not configured")
     location = country_location(country)
-    diagnostics = {"version": 1, "country": country, "queries": [], "candidates": []}
+    diagnostics = {"version": 2, "country": country, "queries": [], "candidates": []}
     rows = combined_shopping_results(
         brand, language, location, country, key, refresh=refresh, diagnostics=diagnostics,
     )
     requested_brand = brand_words(brand)
-    rows = enrich_product_rows(rows, requested_brand, country)
+    rows = enrich_product_rows(rows, requested_brand, country, language=language, key=key,
+                               refresh=refresh, diagnostics=diagnostics)
 
     offers = []
     seen_links = set()
@@ -689,7 +729,9 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
             continue
         entry.update(source=row.get("_search_source"), retailer=row.get("source"),
                      title=str(row.get("title") or "")[:500], url=str(row.get("link") or row.get("product_link") or "")[:2048],
-                     detail_status=row.get("_detail_status"))
+                     detail_status=row.get("_detail_status"),
+                     indexed_lookup_status=row.get("_indexed_lookup", {}).get("status"),
+                     indexed_evidence_urls=row.get("_indexed_lookup", {}).get("evidence_urls", []))
         amount, price, title = row.get("extracted_price"), row.get("price"), row.get("title")
         consumer = consumer_offer(row)
         reason = None
@@ -701,7 +743,8 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
             reason = "out_of_stock"
         elif not isinstance(title, str):
             reason = "missing_title"
-        elif MULTIPACK.search(title) or MULTIPACK.search(str(row.get("_product_title") or "")):
+        elif (MULTIPACK.search(title) or MULTIPACK.search(str(row.get("_product_title") or ""))
+              or MULTIPACK.search(str(row.get("_indexed_title") or ""))):
             reason = "multipack"
         elif not matches_brand(row, title, requested_brand):
             reason = "brand_mismatch"

@@ -124,6 +124,9 @@ class ProductEvidenceTests(unittest.TestCase):
 
 class SearchCorrectionsTests(unittest.TestCase):
     def setUp(self):
+        indexed = patch('pilot_oracle.lookup_indexed_product', return_value={'_indexed_lookup': {'status': 'no_matching_product'}})
+        indexed.start()
+        self.addCleanup(indexed.stop)
         self.sites = patch('pilot_oracle.retailer_site_results', return_value=[])
         self.sites.start()
         self.addCleanup(self.sites.stop)

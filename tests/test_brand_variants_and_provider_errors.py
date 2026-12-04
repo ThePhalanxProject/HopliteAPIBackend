@@ -10,6 +10,11 @@ from pilot_product_evidence import provider_failure, provider_results, retailer_
 
 
 class BrandVariantTests(unittest.TestCase):
+    def setUp(self):
+        indexed = patch('pilot_oracle.lookup_indexed_product', return_value={'_indexed_lookup': {'status': 'no_matching_product'}})
+        indexed.start()
+        self.addCleanup(indexed.stop)
+
     def test_brand_spelling_variants_match_in_both_titles_and_metadata(self):
         variants = ('Xtra', 'X-TRA', 'X–TRA', 'X.TRA', 'X TRA')
         for requested in variants:
@@ -89,6 +94,11 @@ class BrandVariantTests(unittest.TestCase):
 
 
 class ProviderFailureTests(unittest.TestCase):
+    def setUp(self):
+        indexed = patch('pilot_oracle.lookup_indexed_product', return_value={'_indexed_lookup': {'status': 'no_matching_product'}})
+        indexed.start()
+        self.addCleanup(indexed.stop)
+
     def test_upstream_http_status_and_timeouts_are_classified_without_secrets(self):
         for status, expected in ((429, 'rate_limited'), (401, 'authentication_or_access_denied'),
                                  (403, 'authentication_or_access_denied'), (503, 'upstream_http_error')):
