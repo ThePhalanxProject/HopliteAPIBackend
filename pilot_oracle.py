@@ -706,18 +706,32 @@ def price_display_order(offer):
             (offer.get("retailer") or "").casefold(), offer.get("title") or "")
 
 
-def search_price_offers(brand, language, location, country, *, refresh=False, postal_code=None, preferences=None):
+def search_price_offers(brand, language, location, country, *, refresh=False, postal_code=None, preferences=None, provider="serpapi"):
+    if provider == "kimi":
+        from pilot_kimi_search import kimi_product_rows
+        rows, diagnostics = kimi_product_rows(brand, language, country, preferences=preferences)
+        return select_price_offers(rows, brand, language, country, preferences=preferences, diagnostics=diagnostics)
+    if provider != "serpapi":
+        raise HTTPException(422, "Unsupported price search provider")
     key = getenv("SERPAPI_API_KEY")
     if not key:
         raise HTTPException(503, "Shopping search is not configured")
     location = country_location(country)
-    diagnostics = {"version": 2, "country": country, "queries": [], "candidates": []}
+    diagnostics = {"version": 2, "provider": "serpapi", "country": country, "queries": [], "candidates": []}
     rows = combined_shopping_results(
         brand, language, location, country, key, refresh=refresh, diagnostics=diagnostics,
     )
     requested_brand = brand_words(brand)
     rows = enrich_product_rows(rows, requested_brand, country, language=language, key=key,
                                refresh=refresh, diagnostics=diagnostics)
+    return select_price_offers(rows, brand, language, country, preferences=preferences, diagnostics=diagnostics)
+
+
+def select_price_offers(rows, brand, language, country, *, preferences=None, diagnostics=None):
+    """Apply the same consumer rules and price ordering to either search provider."""
+    location = country_location(country)
+    requested_brand = brand_words(brand)
+    diagnostics = diagnostics if diagnostics is not None else {"version": 2, "queries": [], "candidates": []}
 
     offers = []
     seen_links = set()
@@ -923,8 +937,10 @@ def summarize_price_offers(result, language, country):
     }
 
 
-def pilot_prices(brand, language, location, country, *, refresh=False, postal_code=None, preferences=None):
+def pilot_prices(brand, language, location, country, *, refresh=False, postal_code=None, preferences=None, provider="serpapi"):
+    options = {"provider": provider} if provider != "serpapi" else {}
     result = search_price_offers(
-        brand, language, location, country, refresh=refresh, preferences=preferences,
+        brand, language, location, country, refresh=refresh, preferences=preferences, **options,
     )
     return summarize_price_offers(result, language, country)
+

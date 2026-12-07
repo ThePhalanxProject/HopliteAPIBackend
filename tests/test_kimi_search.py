@@ -1,0 +1,235 @@
+"""Kimi experiment stays opt-in and shares the existing authenticated price contract."""
+import json
+import os
+import unittest
+from contextlib import ExitStack
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+import requests
+import test_pilot_surveys as surveys
+from agent import AgentError, call_kimi_search_agent
+from database import Base, SessionLocal, engine
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from main import app
+from models import PilotPriceSearch, PilotUser
+from pilot_oracle import search_price_offers
+from pilot_price_provider import price_search_provider
+
+CARREFOUR = 'https://www.carrefour.fr/p/lessive-liquide-total-4en1-x-tra-3178041363488'
+
+
+def offer(retailer='Carrefour', price=9.99, count=63, link=CARREFOUR, **changes):
+    value = {
+        'product_title': 'Lessive liquide Total 4en1 X-TRA', 'retailer': retailer,
+        'product_url': link, 'country': 'fr', 'pack_price': price, 'currency': 'EUR',
+        'wash_count': count, 'availability': 'unknown',
+        'price_evidence': {'url': link, 'quote': f'Prix {price:.2f} EUR. 3,52 € / L'},
+        'wash_evidence': {'url': link, 'quote': f'Nombre de lavages : {count}'},
+    }
+    value.update(changes)
+    return value
+
+
+def discovery(offers=None):
+    return {'web_search_performed': True, 'offers': offers if offers is not None else [offer()],
+            'retailer_checks': [{'retailer': 'Carrefour', 'status': 'found'}]}
+
+
+class KimiValidationTests(unittest.TestCase):
+    def search(self, offers=None, response=None, preferences=None):
+        with patch.dict(os.environ, {'SERPAPI_API_KEY': ''}), \
+             patch('pilot_kimi_search.call_kimi_search_agent', return_value=response if response is not None else discovery(offers)) as agent, \
+             patch('pilot_oracle.shopping_results', side_effect=AssertionError('SerpApi must not run')), \
+             patch('pilot_oracle.retailer_site_results', side_effect=AssertionError('SerpApi must not run')), \
+             patch('requests.get', side_effect=AssertionError('No hidden page/provider search')):
+            result = search_price_offers('Xtra', 'fr', 'ignored city', 'fr', postal_code='80000',
+                                         provider='kimi', preferences=preferences)
+        return result, agent.call_args.args[0]
+
+    def test_explicit_evidence_uses_backend_math_without_serpapi_and_country_only(self):
+        result, payload = self.search(preferences={'carrefour': 2})
+        self.assertEqual(result['offers'][0]['price_per_wash'], 0.1586)
+        self.assertEqual(result['offers'][0]['preference_score'], 2)
+        self.assertEqual(result['offers'][0]['price_source'], 'kimi_web_search_reported')
+        self.assertEqual(result['diagnostics']['evidence_origin'], 'agent_reported_not_independently_verified')
+        self.assertNotIn('80000', str(payload))
+        self.assertNotIn('ignored city', str(payload))
+        self.assertEqual(payload['preference_scores'], {'carrefour': 2})
+        self.assertIn('Xtra lessive liquide', payload['queries'])
+        self.assertIn('Xtra liquid detergent', payload['queries'])
+        self.assertIn('Auchan', [t['retailer'] for t in payload['retailer_targets']])
+
+    def test_known_retailer_cannot_use_another_domain_or_another_pack(self):
+        for change in ({'product_url': 'https://carrefour.evil.example/p/xtra'},
+                       {'price_evidence': {'url': CARREFOUR.replace('3488', '4485'), 'quote': '9.99 EUR'}}):
+            with self.subTest(change=change):
+                result, _ = self.search([offer(**change)])
+                self.assertEqual(result['offers'], [])
+                self.assertIn(result['diagnostics']['candidates'][0]['reason'],
+                              ('outside_official_domain', 'missing_same_product_evidence'))
+
+    def test_unit_only_conditional_or_conflicting_prices_are_not_pack_evidence(self):
+        for quote in ('9.99 EUR / L', 'À partir de 9.99 EUR', '9.99 EUR avec la carte', '9.99 EUR ou 12.99 EUR'):
+            with self.subTest(quote=quote):
+                result, _ = self.search([offer(price_evidence={'url': CARREFOUR, 'quote': quote})])
+                self.assertEqual(result['offers'], [])
+                self.assertEqual(result['diagnostics']['candidates'][0]['reason'], 'price_evidence_mismatch')
+
+    def test_missing_and_conflicting_wash_evidence_are_rejected(self):
+        for quote in ('2.835 L', '28 lavages', '63 lavages ou 28 lavages'):
+            result, _ = self.search([offer(wash_evidence={'url': CARREFOUR, 'quote': quote})])
+            self.assertEqual(result['offers'], [])
+            self.assertEqual(result['diagnostics']['candidates'][0]['reason'], 'wash_evidence_mismatch')
+
+    def test_existing_brand_business_multipack_country_and_stock_filters_apply(self):
+        for changes, reason in (
+            ({'product_title': 'Lessive liquide Ariel'}, 'brand_mismatch'),
+            ({'price_evidence': {'url': CARREFOUR, 'quote': '9.99 EUR HT'}}, 'business_only'),
+            ({'product_title': 'Lot de 3 lessives liquides XTRA'}, 'multipack'),
+            ({'country': 'be'}, 'country_conflict'),
+            ({'availability': 'out_of_stock'}, 'out_of_stock'),
+            ({'product_title': 'Lessive capsules XTRA'}, 'not_liquid_detergent'),
+        ):
+            with self.subTest(reason=reason):
+                result, _ = self.search([offer(**changes)])
+                self.assertEqual(result['offers'], [])
+                self.assertEqual(result['diagnostics']['candidates'][0]['reason'], reason)
+
+    def test_backend_keeps_amazon_and_chain_caps_and_global_price_order(self):
+        offers = [offer(link=CARREFOUR+f'?sku={i}', price=p) for i, p in enumerate((12, 9.99, 11))]
+        offers += [offer('Amazon.fr', p, link=f'https://www.amazon.fr/dp/TEST00000{i}') for i, p in enumerate((8, 10))]
+        result, _ = self.search(offers, preferences={'carrefour': 100})
+        self.assertEqual([o['retailer'] for o in result['offers']].count('Amazon.fr'), 1)
+        self.assertEqual([o['retailer'] for o in result['offers']].count('Carrefour'), 2)
+        amounts = [o['price_per_wash'] for o in result['offers']]
+        self.assertEqual(amounts, sorted(amounts))
+
+    def test_unknown_consumer_retailer_with_matching_domain_can_remain(self):
+        result, _ = self.search([offer('ShopExample', link='https://shopexample.fr/p/xtra-3178041363488')])
+        self.assertEqual(len(result['offers']), 1)
+
+    def test_malformed_fields_do_not_crash_request(self):
+        for changes in ({'country': None}, {'country': []}, {'pack_price': True}, {'wash_count': True},
+                        {'retailer': {}}, {'price_evidence': None}):
+            result, _ = self.search([offer(**changes)])
+            self.assertEqual(result['offers'], [])
+
+    def test_no_live_search_claim_and_invalid_response_fail_with_audit(self):
+        for response, code in (({}, 'live_search_not_reported'),
+                               ({'web_search_performed': True, 'offers': 'invalid'}, 'invalid_kimi_response')):
+            with self.assertRaises(HTTPException) as raised:
+                self.search(response=response)
+            self.assertEqual(raised.exception.diagnostics['queries'][0]['error'], code)
+
+
+class KimiAgentClientTests(unittest.TestCase):
+    def test_native_web_agent_call_has_no_shared_history_and_uses_dedicated_credentials(self):
+        response = Mock()
+        response.json.return_value = {'message': json.dumps(discovery())}
+        env = {'HOSTMAN_AGENT_ACCESS_ID': 'normal', 'HOSTMAN_AGENT_BEARER_TOKEN': 'normal-secret',
+               'HOSTMAN_KIMI_SEARCH_ACCESS_ID': 'search', 'HOSTMAN_KIMI_SEARCH_BEARER_TOKEN': 'search-secret'}
+        with patch.dict(os.environ, env), patch('agent.requests.post', return_value=response) as post:
+            result = call_kimi_search_agent({'reference_brand': 'Xtra'})
+        self.assertTrue(result['web_search_performed'])
+        self.assertIn('/agents/search/call', post.call_args.args[0])
+        self.assertEqual(post.call_args.kwargs['headers']['Authorization'], 'Bearer search-secret')
+        self.assertNotIn('parent_message_id', post.call_args.kwargs['json'])
+        self.assertIn('WEB SEARCH', post.call_args.kwargs['json']['message'])
+
+    def test_failure_messages_do_not_expose_credentials_or_provider_error_urls(self):
+        with patch.dict(os.environ, {'HOSTMAN_AGENT_ACCESS_ID': 'normal', 'HOSTMAN_AGENT_BEARER_TOKEN': 'secret'}), \
+             patch('agent.requests.post', side_effect=requests.Timeout('secret')):
+            with self.assertRaises(AgentError) as error:
+                call_kimi_search_agent({})
+        self.assertNotIn('secret', str(error.exception))
+
+
+class KimiApiTests(unittest.TestCase):
+    def setUp(self):
+        Base.metadata.drop_all(engine)
+        Base.metadata.create_all(engine)
+        self.client = TestClient(app)
+        self.user_id, self.headers = surveys.SurveyTests.account(self, 'fr')
+
+    def stubs(self, response=None):
+        stack = ExitStack()
+        stack.enter_context(patch.dict(os.environ, {'PILOT_KIMI_TEST_PARTICIPANTS': ''}))
+        self.agent = stack.enter_context(patch('pilot_kimi_search.call_kimi_search_agent', return_value=response if response is not None else discovery()))
+        stack.enter_context(patch('pilot_oracle.oracle_copy', return_value=(
+            '- Lessive liquide XTRA | Pack | Utilisation | URL', 'kimi')))
+        return stack
+
+    def test_synchronous_same_endpoint_and_body_return_existing_fields_and_save_trace(self):
+        with self.stubs():
+            r = self.client.post('/pilot/prices?provider=kimi', headers=self.headers,
+                                 json={'brand': 'Xtra', 'country': 'fr', 'refresh': True})
+        self.assertEqual(r.status_code, 200, r.text)
+        data = r.json()
+        for key in ('search_id', 'status_url', 'offers', 'message', 'message_source', 'country', 'language'):
+            self.assertIn(key, data)
+        self.assertIn('https://www.carrefour.fr/', data['message'])
+        self.assertIn('Par utilisation', data['message'])
+        with SessionLocal() as db:
+            saved = db.get(PilotPriceSearch, data['search_id'])
+            self.assertEqual(saved.result['diagnostics']['provider'], 'kimi')
+            self.assertEqual(saved.user_id, self.user_id)
+
+    def test_progressive_search_and_polling_preserve_auth_and_provider_trace(self):
+        with self.stubs():
+            r = self.client.post('/pilot/prices?provider=kimi&progressive=true', headers=self.headers,
+                                 json={'brand': 'Xtra', 'country': 'fr'})
+        self.assertEqual(r.status_code, 200, r.text)
+        status = self.client.get(r.json()['status_url'], headers=self.headers)
+        self.assertEqual(status.json()['status'], 'complete')
+        self.assertEqual(status.json()['diagnostics']['provider'], 'kimi')
+        self.assertEqual(self.client.get(r.json()['status_url']).status_code, 401)
+        _, other = surveys.SurveyTests.account(self)
+        self.assertEqual(self.client.get(r.json()['status_url'], headers=other).status_code, 404)
+
+    def test_account_opt_in_routes_unchanged_primio_request_only_for_that_account(self):
+        with SessionLocal() as db:
+            code = db.get(PilotUser, self.user_id).participant_code
+        self.assertEqual(price_search_provider(code), 'serpapi')
+        with self.stubs(), patch.dict(os.environ, {'PILOT_KIMI_TEST_PARTICIPANTS': code}):
+            r = self.client.post('/pilot/prices', headers=self.headers, json={'brand': 'Xtra', 'country': 'fr'})
+            self.assertEqual(price_search_provider('different-user'), 'serpapi')
+            self.assertEqual(price_search_provider(code, 'serpapi'), 'serpapi')
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()['diagnostics']['provider'], 'kimi')
+
+    def test_existing_select_event_is_reused_and_preferences_are_separate_per_user(self):
+        with self.stubs():
+            first = self.client.post('/pilot/prices?provider=kimi', headers=self.headers,
+                                     json={'brand': 'Xtra', 'country': 'fr'}).json()
+            event = self.client.post('/pilot/prices/preferences', headers=self.headers, json={
+                'request_id': str(uuid4()), 'search_id': first['search_id'],
+                'offer_url': 'https://www.carrefour.fr/', 'action': 'select'})
+            self.assertEqual(event.status_code, 204, event.text)
+            r = self.client.post('/pilot/prices?provider=kimi', headers=self.headers,
+                                 json={'brand': 'Xtra', 'country': 'fr'})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(self.agent.call_args.args[0]['preference_scores'], {'carrefour': 2})
+            _, other = surveys.SurveyTests.account(self)
+            self.client.post('/pilot/prices?provider=kimi', headers=other, json={'brand': 'Xtra', 'country': 'fr'})
+            self.assertEqual(self.agent.call_args.args[0]['preference_scores'], {})
+
+    def test_failed_live_search_is_saved_in_both_execution_modes(self):
+        for mode in ('', '&progressive=true'):
+            with self.stubs(response={'web_search_performed': False, 'offers': []}):
+                r = self.client.post('/pilot/prices?provider=kimi'+mode, headers=self.headers,
+                                     json={'brand': 'Xtra', 'country': 'fr'})
+            if not mode:
+                self.assertEqual(r.status_code, 503, r.text)
+            else:
+                status = self.client.get(r.json()['status_url'], headers=self.headers).json()
+                self.assertEqual(status['status'], 'failed')
+            with SessionLocal() as db:
+                saved = db.query(PilotPriceSearch).filter_by(user_id=self.user_id).order_by(PilotPriceSearch.created_at.desc()).first()
+                self.assertEqual(saved.status, 'failed')
+                self.assertEqual(saved.result['diagnostics']['queries'][0]['error'], 'live_search_not_reported')
+
+
+if __name__ == '__main__':
+    unittest.main()

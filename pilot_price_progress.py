@@ -56,16 +56,17 @@ def save_progress(search_id: str, status: str, result: dict | None = None) -> No
         ).values(**values))
 
 
-def run_price_search(search_id: str, query: PriceSearch, language: str) -> None:
+def run_price_search(search_id: str, query: PriceSearch, language: str, *, provider="serpapi") -> None:
     with SessionLocal() as db:
         search = db.get(PilotPriceSearch, search_id)
         if search is None:
             return
         scores = preference_scores(db, search.user_id, query.brand, query.country)
     try:
+        provider_options = {"provider": provider} if provider != "serpapi" else {}
         result = search_price_offers(
             query.brand, language, query.city, query.country,
-            refresh=query.refresh, postal_code=query.postal_code, preferences=scores,
+            refresh=query.refresh, postal_code=query.postal_code, preferences=scores, **provider_options,
         )
     except Exception as exc:
         logger.warning("Pilot price search %s failed (%s)", search_id, type(exc).__name__)
@@ -102,3 +103,4 @@ def translate_price_search(search_id, language):
         if search is not None and search.result.get("language") == language:
             search.result = translated
             search.status = "complete"
+

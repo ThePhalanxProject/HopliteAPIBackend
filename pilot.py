@@ -19,6 +19,7 @@ from pilot_language import account_language
 from pilot_rewards import ensure_reward_account, sync_reward_account
 from pilot_account_history import USAGE_POINTS, REFILL_POINTS, POINTS_PER_EURO, sync_cashback_history
 from pilot_preferences import preference_scores
+from pilot_price_provider import price_search_provider
 from pilot_price_progress import price_search_snapshot, run_price_search, translate_price_search
 from database import Base, SessionLocal, engine
 from models import PilotBurstRefillAlert, PilotMessagePreference, PilotOfferPreference, PilotPack, PilotPriceSearch, PilotRefillAlert, PilotRefillEvent, PilotRefillOracle, PilotRefillSurvey, PilotSession, PilotUsageEvent, PilotUsageOracle, PilotUser
@@ -545,9 +546,11 @@ def search_prices(
     user: PilotUser = Depends(participant),
     db: Session = Depends(get_db),
     progressive: bool = False,
+    provider: Literal["serpapi", "kimi"] | None = None,
 ):
     user_id = user.id
     language = message_language(db, user_id)
+    selected_provider = price_search_provider(user.participant_code, provider)
     if progressive:
         now = datetime.now(timezone.utc)
         db.execute(delete(PilotPriceSearch).where(
@@ -559,15 +562,16 @@ def search_prices(
         snapshot = {**price_search_snapshot(search, now), "language": language}
         db.add(search)
         db.commit()
-        tasks.add_task(run_price_search, snapshot["search_id"], query, language)
+        tasks.add_task(run_price_search, snapshot["search_id"], query, language, provider=selected_provider)
         return snapshot
 
     scores = preference_scores(db, user_id, query.brand, query.country)
     db.rollback()
     try:
+        provider_options = {"provider": selected_provider} if selected_provider != "serpapi" else {}
         result = pilot_prices(
             query.brand, language, query.city, query.country,
-            refresh=query.refresh, postal_code=query.postal_code, preferences=scores,
+            refresh=query.refresh, postal_code=query.postal_code, preferences=scores, **provider_options,
         )
     except HTTPException as exc:
         trace = getattr(exc, "diagnostics", None)
@@ -776,3 +780,4 @@ if __name__ == "__main__":
             print(provision_participant(db, args.participant_code))
     except IntegrityError:
         parser.exit(1, "Could not provision the participant. Use a unique participant code.\n")
+

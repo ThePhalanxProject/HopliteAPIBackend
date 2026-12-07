@@ -55,6 +55,92 @@ The pilot endpoints do not send notifications.
 
 ### Pilot Oracle and price search
 
+#### Backend-only Kimi search experiment
+
+The production default remains SerpApi. No Flutter/Primio code, request body,
+bearer authentication, saved language preference, polling URL, price message
+format or database schema changes are required for this experiment.
+
+The same authenticated `POST /pilot/prices` accepts an optional query parameter:
+`?provider=kimi` (or `?provider=kimi&progressive=true`). An explicit
+`?provider=serpapi` runs the existing provider for a comparison. Neither provider
+silently falls back to the other, so failures remain visible in the test trace.
+Each completed test is saved as a separate user-owned `pilot_price_searches` row.
+
+To test directly from the installed application, set this **backend** environment
+variable to the participant codes to opt in, for example:
+
+```text
+PILOT_KIMI_TEST_PARTICIPANTS=SMOKE-A
+```
+
+Only that account's subsequent price requests use Kimi; other accounts continue
+using SerpApi. The app supplies the brand and country as before. Remove the code
+from this setting to restore the previous provider on the next price refresh.
+Old saved searches are not rerun or relabeled when the setting changes.
+
+The experiment uses the existing Hostman native `/call` API. Enable **Web Search**
+for the search agent in Hostman: AI Services → Agents → the agent → Management →
+Web search → Modify → On → Save. Native API agent settings apply; the
+OpenAI-compatible agent API does not support web search. The backend cannot turn
+on this agent setting through a normal message, and it cannot independently
+prove a tool was executed from the native API's message-only reply.
+
+By default, the existing `HOSTMAN_AGENT_ACCESS_ID` and
+`HOSTMAN_AGENT_BEARER_TOKEN` are reused. For a separate search agent, configure
+`HOSTMAN_KIMI_SEARCH_ACCESS_ID` and `HOSTMAN_KIMI_SEARCH_BEARER_TOKEN` instead.
+Keep its model set to Kimi, enable Web Search and permit the relevant retailer
+domains (including Amazon). Search requests start new chats without a parent
+message ID. Stock and refill prompts retain their existing code path.
+
+Kimi receives the brand, country-only location, English/French search phrases,
+the country retailer targets, request time and that account's stored retailer
+preference scores. It is instructed to search all targets and provide structured
+offers plus short source excerpts for the exact pack price and wash count.
+The request timeout is five seconds to connect and 45 seconds to read; normal
+Oracle summarization still follows. No SerpApi discovery, product evidence or
+homepage searches are used on this path.
+
+The backend checks exact-product source URLs, monetary excerpts, wash-count
+excerpts, brand, liquid product type, consumer exclusions and country. It then
+uses the same price-per-wash calculation, major-outlet inclusion policy, Amazon
+limit of one, other-outlet limit of two and global cheapest-first order. Existing
+Kimi summary formatting and official outlet links are reused.
+
+**This is an opt-in comparison, not a claim of verified live prices.** Native
+Hostman replies expose the agent's answer, not an independently verifiable web
+tool trace. `web_search_performed=true` and source excerpts are self-reported by
+the agent. The backend checks consistency; it does not independently fetch and
+verify those excerpts. The diagnostic `evidence_origin` explicitly records
+`agent_reported_not_independently_verified`. If Kimi reports no live search, the
+request fails with trace code `live_search_not_reported`. Review actual outlet
+pages before enabling this provider for more participants.
+
+Existing `POST /pilot/prices/preferences` events are reused as before: a click
+scores one and a selection scores two, deduplicated per search/offer. Preferences
+remain separate per account, brand and country and are supplied on future Kimi
+requests. This change does not add client interaction events; new preferences
+can accumulate only if the installed app already sends that endpoint.
+
+Inspect recent provider tests:
+
+```sql
+SELECT s.id, u.participant_code, s.created_at, s.status,
+       s.result::jsonb #>> '{diagnostics,provider}' AS provider,
+       s.result::jsonb #> '{diagnostics,queries}' AS queries,
+       s.result::jsonb #> '{diagnostics,retailer_checks}' AS retailer_checks,
+       s.result::jsonb #> '{diagnostics,evidence_lookups}' AS evidence
+FROM pilot_price_searches s
+JOIN pilot_users u ON u.id = s.user_id
+ORDER BY s.created_at DESC
+LIMIT 5;
+```
+
+References:
+https://hostman.com/docs/ai-services/ai-agents/manage-agents/web-search/
+https://hostman.com/docs/ai-services/ai-agents/api-usage/native-api/
+https://hostman.com/docs/ai-services/ai-agents/api-usage/openai-compatible-api/
+
 An accepted usage tap earns 5 points. `POST /pilot/pack/refill` takes
 `{"request_id":"<UUID>"}` and restores an activated, partially used or empty
 pack to 1.5 L. A refill earns 10 points and starts a new forecast cycle.
@@ -711,3 +797,4 @@ JOIN pilot_users u ON u.id = c.user_id
 WHERE u.participant_code = 'SMOKE-E'
 ORDER BY c.id;
 ```
+
