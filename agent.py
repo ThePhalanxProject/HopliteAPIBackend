@@ -9,6 +9,55 @@ import requests
 HOSTMAN_AGENT_URL = "https://agent.hostman.com/api/v1/cloud-ai/agents/{access_id}/call"
 
 
+def _hostman_error_info(response, *, secrets=()):
+    """Keep documented error metadata and a bounded, redacted error message only."""
+    try:
+        data = response.json()
+    except (ValueError, AttributeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    known_codes = {
+        "bad_request", "agent_not_active", "agent_suspended", "agent_insufficient_balance",
+        "model_not_supported", "responses_api_not_supported", "conversations_api_not_supported",
+        "provider_error", "token_limit_exceeded", "unauthorized_access", "agent_not_found",
+        "unknown_server_error", "knowledge_base_search_unavailable",
+    }
+    code = data.get("error_code")
+    out = {"upstream_code": code if isinstance(code, str) and code in known_codes else "other"}
+    details = data.get("details")
+    if isinstance(details, dict):
+        status = details.get("provider_status")
+        if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
+            out["provider_status"] = status
+    request_id = data.get("response_id")
+    if isinstance(request_id, str) and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", request_id):
+        out["upstream_request_id"] = request_id
+
+    def messages(value, depth=0):
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, list):
+            return [v for v in value[:3] if isinstance(v, str)]
+        if isinstance(value, dict) and depth < 3:
+            return [s for field in ("message", "detail", "error", "provider_error", "provider_message")
+                    for s in messages(value.get(field), depth + 1)]
+        return []
+
+    text = " ".join(messages(data.get("message")) + messages(details))
+    # Redact before truncating so a boundary cannot expose part of a known secret.
+    for secret in secrets:
+        if isinstance(secret, str) and secret:
+            text = text.replace(secret, "[redacted]")
+    text = re.sub(r"https?://[^\s\"<>]+", "[url]", text, flags=re.I)
+    text = re.sub(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]", text, flags=re.I)
+    text = re.sub(r"\b(api[_ -]?key|password|token|authorization)\s*[:=]\s*[\"']?[^\s,;\"']+", r"\1=[redacted]", text, flags=re.I)
+    text = " ".join(text.split())[:500]
+    if text:
+        out["upstream_detail"] = text
+    return out
+
+
 def call_kimi_search_agent(payload):
     """Separate native-API request; never reuse a user's or another task's chat history."""
     access_id = os.getenv("HOSTMAN_KIMI_SEARCH_ACCESS_ID") or os.getenv("HOSTMAN_AGENT_ACCESS_ID")
@@ -63,8 +112,11 @@ def call_kimi_search_agent(payload):
         if not isinstance(status, int):
             candidate_status = getattr(response, "status_code", None)
             status = candidate_status if isinstance(candidate_status, int) else None
-        code = "kimi_authentication" if status in (401, 403) else "kimi_rate_limited" if status == 429 else "kimi_upstream_http_error"
-        raise KimiSearchError(code, upstream_status=status) from None
+        error_response = exc.response if exc.response is not None else response
+        info = _hostman_error_info(error_response, secrets=(token, access_id, prompt))
+        effective_status = info.get("provider_status", status)
+        code = "kimi_authentication" if effective_status in (401, 403) else "kimi_rate_limited" if effective_status == 429 else "kimi_upstream_http_error"
+        raise KimiSearchError(code, upstream_status=status, **info) from None
     except ValueError:
         raise KimiSearchError("kimi_invalid_http_json") from None
     except requests.RequestException:
@@ -80,11 +132,16 @@ class AgentError(RuntimeError):
 
 class KimiSearchError(AgentError):
     """Safe structured failures; never retain raw response bodies or request URLs."""
-    def __init__(self, code, *, upstream_status=None, finish_reason=None):
+    def __init__(self, code, *, upstream_status=None, finish_reason=None,
+                 upstream_code=None, provider_status=None, upstream_detail=None, upstream_request_id=None):
         super().__init__(code)
         self.code = code
         self.upstream_status = upstream_status
         self.finish_reason = finish_reason
+        self.upstream_code = upstream_code
+        self.provider_status = provider_status
+        self.upstream_detail = upstream_detail
+        self.upstream_request_id = upstream_request_id
 
 
 def _parse_agent_json(candidate: Any) -> Dict[str, Any]:

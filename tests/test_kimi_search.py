@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import requests
 import test_pilot_surveys as surveys
-from agent import AgentError, KimiSearchError, call_kimi_search_agent
+from agent import AgentError, KimiSearchError, call_kimi_search_agent, _hostman_error_info
 from database import Base, SessionLocal, engine
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -126,6 +126,48 @@ class KimiValidationTests(unittest.TestCase):
 
 
 class KimiAgentClientTests(unittest.TestCase):
+    def test_documented_hostman_error_detail_is_bounded_and_redacted(self):
+        response = Mock()
+        response.json.return_value = {
+            'error_code': 'provider_error', 'message': 'Invalid tools for agent private-agent-id, Bearer private-token. https://private.example/call?token=other-secret',
+            'details': {'provider_status': 400, 'provider_error': {'message': 'Unsupported tool schema. api_key=other-secret'},
+                        'input': 'do-not-copy-the-request', 'headers': {'Authorization': 'do-not-copy-this'}},
+            'response_id': '018f1c2e-3d4b-7a90-b1c2-d3e4f5a6b7c',
+        }
+        info = _hostman_error_info(response, secrets=('private-agent-id', 'private-token'))
+        self.assertEqual(info['upstream_code'], 'provider_error')
+        self.assertEqual(info['provider_status'], 400)
+        self.assertIn('Unsupported tool schema', info['upstream_detail'])
+        self.assertLessEqual(len(info['upstream_detail']), 500)
+        for secret in ('private-agent-id', 'private-token', 'other-secret', 'do-not-copy', 'https://'):
+            self.assertNotIn(secret, str(info))
+
+    def test_hostman_400_preserves_underlying_provider_status(self):
+        for provider_status, code in ((400, 'kimi_upstream_http_error'), (429, 'kimi_rate_limited'),
+                                      (502, 'kimi_upstream_http_error')):
+            response = Mock(status_code=400)
+            response.raise_for_status.side_effect = requests.HTTPError('raw-url-secret', response=response)
+            response.json.return_value = {'error_code': 'provider_error', 'message': 'Provider rejected request',
+                                          'details': {'provider_status': provider_status}}
+            with patch.dict(os.environ, {'HOSTMAN_AGENT_ACCESS_ID': 'normal', 'HOSTMAN_AGENT_BEARER_TOKEN': 'secret'}), \
+                 patch('agent.requests.post', return_value=response):
+                with self.assertRaises(KimiSearchError) as error:
+                    call_kimi_search_agent({})
+            self.assertEqual(error.exception.code, code)
+            self.assertEqual(error.exception.upstream_status, 400)
+            self.assertEqual(error.exception.provider_status, provider_status)
+            self.assertEqual(error.exception.upstream_code, 'provider_error')
+
+    def test_validation_messages_are_selected_without_copying_input_and_long_text(self):
+        response = Mock()
+        response.json.return_value = {'error_code': 'bad_request', 'message': ['message must be a string', 'x'*1000],
+                                      'input': {'password': 'private-input'}}
+        info = _hostman_error_info(response)
+        self.assertEqual(info['upstream_code'], 'bad_request')
+        self.assertIn('message must be a string', info['upstream_detail'])
+        self.assertEqual(len(info['upstream_detail']), 500)
+        self.assertNotIn('private-input', str(info))
+
     def test_native_web_agent_call_has_no_shared_history_and_uses_dedicated_credentials(self):
         response = Mock()
         response.json.return_value = {'message': json.dumps(discovery())}
@@ -318,6 +360,18 @@ class KimiApiTests(unittest.TestCase):
             self.assertEqual(data['status'], 'failed')
             self.assertIn(fragment, data['message'])
             self.assertEqual(data['diagnostics']['queries'][0]['error'], 'kimi_timeout')
+
+    def test_hostman_rejection_details_are_saved_in_the_search_trace(self):
+        with self.stubs():
+            self.agent.side_effect = KimiSearchError('kimi_upstream_http_error', upstream_status=400,
+                upstream_code='provider_error', provider_status=400, upstream_detail='Unsupported tool schema')
+            r = self.client.post('/pilot/prices?provider=kimi&progressive=true', headers=self.headers,
+                                 json={'brand': 'Xtra', 'country': 'fr'})
+        data = self.client.get(r.json()['status_url'], headers=self.headers).json()
+        trace = data['diagnostics']['queries'][0]
+        self.assertEqual(trace['upstream_code'], 'provider_error')
+        self.assertEqual(trace['provider_status'], 400)
+        self.assertEqual(trace['upstream_detail'], 'Unsupported tool schema')
 
     def test_existing_status_url_serves_temporary_then_replacement_results(self):
         import pilot_price_progress

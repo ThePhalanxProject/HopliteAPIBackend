@@ -89,6 +89,13 @@ class KimiProvisionalTests(unittest.TestCase):
         self.assertFalse(records[-1][1]['temporary_results'])
         self.assertNotIn('Je prépare', records[-1][1]['message'])
 
+    def test_retry_uses_the_nested_provider_status_for_wrapped_hostman_400(self):
+        from pilot_price_progress import _retryable_kimi_error
+        for status, expected in ((400, False), (502, True), (503, True)):
+            exc = failure('kimi_upstream_http_error')
+            exc.diagnostics['queries'][0].update(upstream_status=400, provider_status=status)
+            self.assertEqual(_retryable_kimi_error(exc), expected)
+
     def test_waiting_message_has_requested_english_and_saved_french_text(self):
         from pilot_price_progress import kimi_waiting_message
         self.assertEqual(kimi_waiting_message('en'), 'I’m preparing more results—hang in there.')

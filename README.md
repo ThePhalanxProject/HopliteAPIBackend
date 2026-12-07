@@ -149,8 +149,15 @@ Kimi failures now distinguish `kimi_timeout`, `kimi_not_configured`,
 `kimi_authentication`, `kimi_rate_limited`, `kimi_upstream_http_error`,
 `kimi_network_error`, `kimi_invalid_http_json`, `kimi_non_json_response` and
 `kimi_response_incomplete`. The query trace records a safe upstream HTTP status,
-finish reason when relevant, and elapsed seconds. It never saves raw provider
-error bodies, request URLs or credentials. Kimi test failures return the ordinary
+finish reason when relevant, and elapsed seconds. Hostman can wrap several agent
+and provider errors in HTTP 400; the trace therefore also retains its documented
+`error_code` as `upstream_code`, `details.provider_status` as `provider_status`,
+and a short, redacted error message as `upstream_detail`. A valid provider request
+UUID is kept as `upstream_request_id` for support correlation. Full response bodies,
+request URLs, credentials, echoed prompts and validation input objects are not
+stored. When Hostman wraps a temporary provider 429/5xx in HTTP 400, retry behavior
+uses the inner status; actual validation/model/agent-setting rejections are not
+retried as if waiting would fix them. Kimi test failures return the ordinary
 result fields with a visible localized message and `status: failed`; the search
 row remains failed even though the compatible response body is HTTP 200.
 
@@ -198,6 +205,20 @@ References:
 https://hostman.com/docs/ai-services/ai-agents/manage-agents/web-search/
 https://hostman.com/docs/ai-services/ai-agents/api-usage/native-api/
 https://hostman.com/docs/ai-services/ai-agents/api-usage/openai-compatible-api/
+
+To inspect the latest Hostman rejection without exposing credentials:
+
+```sql
+SELECT created_at,
+       result::jsonb #>> '{diagnostics,queries,0,error}' AS error,
+       result::jsonb #>> '{diagnostics,queries,0,upstream_code}' AS hostman_code,
+       result::jsonb #>> '{diagnostics,queries,0,provider_status}' AS provider_status,
+       result::jsonb #>> '{diagnostics,queries,0,upstream_detail}' AS reason
+FROM pilot_price_searches
+WHERE result::jsonb #>> '{diagnostics,provider}' = 'kimi'
+ORDER BY created_at DESC
+LIMIT 1;
+```
 
 An accepted usage tap earns 5 points. `POST /pilot/pack/refill` takes
 `{"request_id":"<UUID>"}` and restores an activated, partially used or empty

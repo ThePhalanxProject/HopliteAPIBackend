@@ -49,6 +49,10 @@ def kimi_product_rows(brand, language, country, *, preferences=None):
         code = getattr(exc, "code", "kimi_agent_unavailable")
         query["upstream_status"] = getattr(exc, "upstream_status", None)
         query["finish_reason"] = getattr(exc, "finish_reason", None)
+        for field in ("upstream_code", "provider_status", "upstream_detail", "upstream_request_id"):
+            value = getattr(exc, field, None)
+            if value is not None:
+                query[field] = value
         fail(502, code, "Kimi web search is unavailable; check the search agent configuration")
     query["elapsed_seconds"] = round(monotonic() - start, 3)
     if not isinstance(result, dict) or result.get("web_search_performed") is not True:

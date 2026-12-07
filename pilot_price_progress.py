@@ -36,7 +36,7 @@ def _retryable_kimi_error(exc):
                     "kimi_invalid_http_json", "kimi_non_json_response", "kimi_response_incomplete",
                     "live_search_not_reported", "invalid_kimi_response"}:
             return True
-        if code == "kimi_upstream_http_error" and query.get("upstream_status") in {None, 500, 502, 503, 504}:
+        if code == "kimi_upstream_http_error" and query.get("provider_status", query.get("upstream_status")) in {None, 500, 502, 503, 504}:
             return True
     return False
 
