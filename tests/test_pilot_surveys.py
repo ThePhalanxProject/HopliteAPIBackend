@@ -47,7 +47,7 @@ class SurveyTests(unittest.TestCase):
 
     def activate(self, headers):
         self.assertEqual(self.client.post('/pilot/pack/start', headers=headers).status_code, 200)
-        for _ in range(7):
+        for _ in range(3):
             r = self.client.post('/pilot/pack/usage?defer_oracle=true', headers=headers,
                                  json={'request_id': str(uuid4())})
             self.assertEqual(r.status_code, 200, r.text)
@@ -183,3 +183,4 @@ class SurveyTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+

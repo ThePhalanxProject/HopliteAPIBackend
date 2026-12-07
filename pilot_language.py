@@ -13,7 +13,7 @@ from database import SessionLocal
 from models import PilotMessagePreference, PilotSession, PilotUser
 
 FRENCH_ERRORS = {
-    "Complete at least 7 uses or record a refill before submitting this survey": "Enregistrez au moins 7 utilisations ou une recharge avant de répondre à ce questionnaire.",
+    "Complete at least 3 uses or record a refill before submitting this survey": "Enregistrez au moins 3 utilisations ou une recharge avant de répondre à ce questionnaire.",
     "Invalid pilot credential": "Session invalide ou expirée. Veuillez vous reconnecter.",
     "No pilot pack assigned": "Aucun produit pilote n’est associé à votre compte.",
     "Start the pilot pack before logging events": "Activez votre produit avant d’enregistrer une utilisation.",
@@ -117,3 +117,4 @@ async def localized_validation_error(request: Request, exc):
         errors.append(entry)
     return JSONResponse(status_code=422, content={"detail": errors},
                         headers={"Content-Language": language})
+

@@ -10,7 +10,7 @@ from pilot_language import account_language
 from models import PilotPack, PilotRefillEvent, PilotRefillSurvey, PilotUsageEvent, PilotUsageSurveyTrigger, PilotSurveyCycle, PilotSurveyAdditionalAnswers, PilotSurveyAnswers
 
 SURVEY_VERSION = 3
-SURVEY_REQUIRED_USES = 7
+SURVEY_REQUIRED_USES = 3
 
 LEGACY_SURVEY_QUESTIONS = {
     "en": (
@@ -196,7 +196,7 @@ def pending_survey(db, user_id):
 
 
 def activate_usage_survey(db, pack, language):
-    """Activate on a refill or seventh use; callers hold the pack lock."""
+    """Activate on a refill or third use; callers hold the pack lock."""
     existing = current_survey(db, pack.user_id)
     if existing is not None:
         return
@@ -229,3 +229,4 @@ def activate_usage_survey(db, pack, language):
         survey_id=survey.id, request_id=qualifying_use.request_id, occurred_at=qualifying_use.occurred_at,
     ))
     db.flush()
+
