@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from agent import AgentError, KIMI_SEARCH_PROMPT_VERSION, call_kimi_search_agent
 from pilot_product_evidence import exact_price, official_url, same_product, text_prices, wash_evidence
 from pilot_kimi_scope import focused_search_context
+from pilot_price_listings import NON_LIQUID
 
 
 def kimi_product_rows(brand, language, country, *, preferences=None, search_context=None):
@@ -137,7 +138,7 @@ def kimi_product_rows(brand, language, country, *, preferences=None, search_cont
                 reason = "price_evidence_mismatch"
             elif parsed_counts != {count}:
                 reason = "wash_evidence_mismatch"
-        if reason is None and re.search(r"\b(?:capsules?|pods|poudre|powder|tablets?)\b", title + ' ' + ' '.join(quotes), re.I):
+        if reason is None and NON_LIQUID.search(title + ' ' + ' '.join(quotes)):
             reason = "not_liquid_detergent"
         if reason is not None:
             diagnostics["candidates"].append({

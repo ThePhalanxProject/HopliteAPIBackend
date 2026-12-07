@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from agent import AgentError, PILOT_LANGUAGE_POLICY_VERSION, call_hoplite_agent
 from pilot_price_messages import final_price_payload
-from pilot_price_listings import collect_serpapi_listings, summary_listings, with_serpapi_listings, LISTING_POLICY_VERSION
+from pilot_price_listings import collect_serpapi_listings, summary_listings, with_serpapi_listings, LISTING_POLICY_VERSION, NON_LIQUID
 from pilot_product_evidence import SEARCH_TIMEOUT, WASH_COUNT, wash_evidence, official_url, retailer_site_results, fetch_product_details, lookup_indexed_product, provider_results, provider_failure
 from pilot_amazon import AMAZON_MARKETPLACES, DIRECT_AMAZON_DOMAINS, country_location, detergent_query, amazon_domain, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
 
@@ -127,7 +127,7 @@ def stock_message(
     )
 
 
-MULTIPACK = re.compile(r"\b(?:lot de|pack of|multipack)\b|\b[2-9]\s*[x×](?=\s|\d|$)|\b(?:les?\s+)?[2-9]\s+(?:bidons|bouteilles|flacons|packs?|bottles)\b", re.IGNORECASE)
+MULTIPACK = re.compile(r"\b(?:lot de|pack of|set of|bundle of|case of|multipack)\b|\b[2-9]\s*[x×](?=\s|\d|$)|\b(?:les?\s+)?[2-9]\s+(?:bidons|bouteilles|flacons|packs?|bottles|liquid detergents)\b", re.IGNORECASE)
 
 
 def shopping_results(query, location, country, language, key, *, refresh=False):
@@ -817,6 +817,8 @@ def select_price_offers(rows, brand, language, country, *, preferences=None, dia
             reason = "out_of_stock"
         elif not isinstance(title, str):
             reason = "missing_title"
+        elif NON_LIQUID.search(title):
+            reason = "not_liquid_detergent"
         elif (MULTIPACK.search(title) or MULTIPACK.search(str(row.get("_product_title") or ""))
               or MULTIPACK.search(str(row.get("_indexed_title") or ""))):
             reason = "multipack"

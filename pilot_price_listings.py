@@ -6,7 +6,8 @@ import re
 from pilot_amazon import offer_identity
 from pilot_product_evidence import exact_price, wash_evidence
 
-LISTING_POLICY_VERSION = 1
+LISTING_POLICY_VERSION = 2
+NON_LIQUID = re.compile(r'\b(?:capsules?|pods|poudre|powder|tablets?|tablettes?|pastilles?)\b', re.I)
 TRACE_LISTING_REASONS = {None, 'missing_or_invalid_pack_price', 'missing_wash_count',
                          'ambiguous_wash_count', 'outlet_limit', 'result_limit', 'duplicate',
                          'missing_currency', 'comparison_currency'}
@@ -24,7 +25,7 @@ def collect_serpapi_listings(rows, brand, country):
         if (not isinstance(title, str) or not matches_brand(row, title, brand_words(brand))
                 or row.get('_out_of_stock') or row.get('_product_mismatch') or row.get('second_hand_condition')
                 or any(MULTIPACK.search(str(row.get(f) or '')) for f in ('title', '_product_title', '_indexed_title'))
-                or re.search(r'\b(?:capsules?|pods|poudre|powder|tablets?)\b', title, re.I)
+                or NON_LIQUID.search(title)
                 or conflicts_with_country(row, country) or amazon_country_conflict(row, country)):
             continue
         consumer = consumer_offer(row)
@@ -82,11 +83,13 @@ def with_serpapi_listings(result):
 
 def summary_listings(result):
     """Recommendations retain their schema; the summary also shows unrankable hits."""
+    from pilot_oracle import MULTIPACK, offer_outlet_key
     result = with_serpapi_listings(result)
     listings, seen = [], set()
     # Prefer the validated comparison if it describes the same product URL.
     for listing in [*result.get('offers', []), *result.get('serpapi_listings', [])]:
-        if not listing.get('outlet_url'):
+        title = str(listing.get('title') or '')
+        if not listing.get('outlet_url') or MULTIPACK.search(title) or NON_LIQUID.search(title):
             continue
         identity = offer_identity(listing.get('url'))
         if identity in seen:
@@ -96,9 +99,31 @@ def summary_listings(result):
     def key(item):
         price = item.get('price_per_wash')
         known = isinstance(price, (float, int, Decimal)) and not isinstance(price, bool) and isfinite(price)
-        return (not known, item.get('currency') or '', Decimal(str(price)) if known else Decimal(0),
+        return (not known, not bool(item.get('listed_price')), item.get('currency') or '', Decimal(str(price)) if known else Decimal(0),
                 str(item.get('retailer') or '').casefold(), str(item.get('title') or ''))
-    return sorted(listings, key=key)
+    displayed, counts = [], {}
+    for listing in sorted(listings, key=key):
+        outlet = offer_outlet_key(listing, result.get('country', ''))
+        limit = 1 if outlet == 'amazon' else 2
+        if counts.get(outlet, 0) >= limit:
+            continue
+        counts[outlet] = counts.get(outlet, 0) + 1
+        displayed.append(listing)
+    # Keep known per-wash prices sorted. For unrankable products, show each
+    # remaining outlet once before adding its second listing.
+    known = [o for o in displayed if o.get('price_per_wash') is not None]
+    covered = {offer_outlet_key(o, result.get('country', '')) for o in known}
+    first, repeated = [], []
+    for listing in displayed:
+        if listing.get('price_per_wash') is not None:
+            continue
+        outlet = offer_outlet_key(listing, result.get('country', ''))
+        if outlet in covered:
+            repeated.append(listing)
+        else:
+            covered.add(outlet)
+            first.append(listing)
+    return known + first + repeated
 
 
 def complete_listing_message(result, language):

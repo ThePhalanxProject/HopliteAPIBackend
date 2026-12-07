@@ -1,4 +1,4 @@
-"""The Oracle shows all matching SerpApi products, including incomplete listings."""
+"""The Oracle covers returned retailers, including incomplete listings."""
 import copy
 import os
 import unittest
@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from main import app
 from models import PilotPriceSearch
 from pilot_oracle import search_price_offers, summarize_price_offers, shopping_message_with_urls
-from pilot_price_listings import collect_serpapi_listings, summary_listings, with_serpapi_listings
+from pilot_price_listings import collect_serpapi_listings, summary_listings, with_serpapi_listings, complete_listing_message
 from pilot_price_progress import final_price_result, price_search_snapshot, _run_kimi_with_provisional
 from pilot_kimi_scope import merge_price_results, result_provider
 from test_kimi_provisional_prices import result, failure
@@ -72,14 +72,52 @@ class SerpApiListingTests(unittest.TestCase):
         self.assertNotIn('Ariel', str(listings))
         self.assertFalse(any(o['url'].endswith(('/lot', '/powder', '/b2b')) for o in listings))
 
-    def test_all_matching_search_hits_are_in_message_even_beyond_recommendation_caps(self):
+    def test_all_matching_hits_are_retained_but_amazon_cannot_flood_the_message(self):
         data = rows()[:1]
         data += [dict(data[0], link='https://www.amazon.fr/dp/TEST00000'+str(i)) for i in range(2, 6)]
         listings = collect_serpapi_listings(data, 'Xtra', 'fr')
         self.assertEqual(len(listings), 5)
         final = summary_listings({'offers': [], 'serpapi_listings': listings})
         message, _ = shopping_message_with_urls(final, None, 'en')
-        self.assertEqual(message.count('- '), 5)
+        self.assertEqual(message.count('- '), 1)
+
+    def test_reported_amazon_heavy_result_keeps_each_major_retailer_visible(self):
+        data = rows()[:1]
+        data += [dict(data[0], price='EUR '+str(20+i), extracted_price=20+i,
+                      link='https://www.amazon.fr/dp/TEST0000'+str(i).zfill(2)) for i in range(2, 20)]
+        for retailer, domain in [('Auchan', 'auchan.fr'), ('Carrefour', 'carrefour.fr'),
+                                 ('Intermarché', 'intermarche.com'), ('Super U', 'coursesu.com')]:
+            data += [{'title': 'XTRA liquide '+str(i)+' lavages', 'source': retailer,
+                      'link': 'https://www.'+domain+'/p/xtra-'+str(i)} for i in (38, 41, 63)]
+        listings = collect_serpapi_listings(data, 'Xtra', 'fr')
+        shown = summary_listings({'country': 'fr', 'offers': [], 'serpapi_listings': listings})
+        self.assertEqual(len(shown), 9)
+        self.assertEqual(sum(o['retailer'] == 'Amazon.fr' for o in shown), 1)
+        self.assertEqual({o['retailer'] for o in shown[:5]}, {'Amazon.fr', 'Auchan', 'Carrefour', 'Intermarché', 'Super U'})
+        for retailer in ('Auchan', 'Carrefour', 'Intermarché', 'Super U'):
+            self.assertEqual(sum(o['retailer'] == retailer for o in shown), 2)
+
+    def test_cached_tablets_and_set_of_four_are_excluded_from_the_compact_message(self):
+        candidates = collect_serpapi_listings(rows(), 'Xtra', 'fr')
+        # Older saved listings predate the corrected exclusion patterns.
+        candidates += [dict(candidates[1], title='Lessive tablettes et doses X-tra', url='https://www.auchan.fr/p/tablettes'),
+                       dict(candidates[0], title='Xtra Total - Set of 4 Liquid Detergents', url='https://www.amazon.fr/dp/SET0000001')]
+        shown = summary_listings({'country': 'fr', 'offers': [], 'serpapi_listings': candidates})
+        self.assertEqual(len(shown), 4)
+        self.assertFalse(any('tablettes' in o['title'] or 'Set of 4' in o['title'] for o in shown))
+
+    def test_version_one_cached_message_is_shortened_without_another_agent_call(self):
+        data = raw_search()
+        data['serpapi_listings'] += [dict(data['serpapi_listings'][0], url='https://www.amazon.fr/dp/TEST00000'+str(i)) for i in range(2, 6)]
+        data.update(listing_policy_version=1, message='Old Amazon-heavy message')
+        with patch('agent.requests.post') as agent:
+            final = complete_listing_message(data, 'en')
+        agent.assert_not_called()
+        self.assertEqual(final['listing_policy_version'], 2)
+        self.assertEqual(final['summary_result_count'], 4)
+        self.assertEqual(final['message'].count('**Amazon.fr**'), 1)
+        self.assertIn('**Auchan**', final['message'])
+        self.assertEqual(len(final['serpapi_listings']), 8)
 
     def test_deadline_is_successful_with_found_listings_even_without_calculable_comparisons(self):
         data = raw_search()
@@ -142,7 +180,7 @@ class CachedSerpApiListingTests(unittest.TestCase):
         agent.assert_not_called()
         with SessionLocal() as db:
             stored = db.get(PilotPriceSearch, key).result
-            self.assertEqual(stored['listing_policy_version'], 1)
+            self.assertEqual(stored['listing_policy_version'], 2)
             self.assertEqual(len(stored['serpapi_listings']), 4)
 
     def test_existing_click_endpoint_accepts_a_displayed_incomplete_listing_with_account_isolation(self):

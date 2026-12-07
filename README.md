@@ -139,23 +139,27 @@ SerpApi comparison currency, so Kimi additions cannot displace existing offers
 by changing the comparison currency. `provisional_search.serpapi_display` records
 the eligible/displayed counts and any omissions without an official outlet URL.
 
-The Oracle summary also includes all matching SerpApi product listings, including
-those without a usable pack price or wash count. These are stored separately as
+The Oracle summary also includes matching product listings from every returned
+SerpApi outlet, including those without a usable pack price or wash count. These are stored separately as
 `serpapi_listings`; the existing `offers` comparison array keeps its numeric fields
-and outlet caps. The message includes every deduplicated matching listing without
-those shortlist caps, so an outlet is not hidden merely because no price per wash
-can be calculated. Known comparisons appear first, with incomplete listings after
-them. Missing pack prices read `price unavailable` / `prix indisponible`; missing
+and outlet caps. Summary policy version 2 restores the same diversity limits in
+the message: one Amazon listing and at most two per other outlet, including
+incomplete listings. All matching search hits remain stored, but cannot flood
+the message with repeated Amazon offers. Known comparisons appear first in
+price order. For incomplete products, each remaining outlet appears once before
+its second listing, so missing price-per-wash data does not hide a retailer.
+Missing pack prices read `price unavailable` / `prix indisponible`; missing
 prices per use read `unavailable` / `indisponible`. No values are invented.
 Wrong-brand, obvious non-liquid, multipack, business-only, unavailable and
 explicitly foreign-country listings stay excluded, and an official outlet URL
 is still required. Raw search snippets are never copied into the Oracle message.
 
-`summary_result_count` reports message coverage. The complete listing set is used
+`summary_result_count` reports message coverage. The same compact selection is used
 for provisional messages, final summaries, Kimi failures and deadline fallback.
 Completed older searches can recover these listings from their stored SerpApi
 candidate trace on the existing status GET, without another search/model call;
 the corrected message and listing policy version are persisted per account.
+Version 1 Amazon-heavy messages are also reformatted locally without paid calls.
 Primio continues using the same message field and polling URL.
 
 The latest completed search for the same account, brand and country supplies
