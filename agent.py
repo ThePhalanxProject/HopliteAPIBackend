@@ -14,7 +14,7 @@ def call_kimi_search_agent(payload):
     access_id = os.getenv("HOSTMAN_KIMI_SEARCH_ACCESS_ID") or os.getenv("HOSTMAN_AGENT_ACCESS_ID")
     token = os.getenv("HOSTMAN_KIMI_SEARCH_BEARER_TOKEN") or os.getenv("HOSTMAN_AGENT_BEARER_TOKEN")
     if not access_id or not token:
-        raise AgentError("Kimi search agent is not configured")
+        raise KimiSearchError("kimi_not_configured")
     prompt = (
         "You are testing live detergent price discovery for Hoplite. Use your enabled WEB SEARCH tools now. "
         "Never use training knowledge, remembered prices or supplied preferences as evidence of a current price. "
@@ -39,21 +39,36 @@ def call_kimi_search_agent(payload):
         "Report web_search_performed true only after actually using a live search tool. "
         "BACKEND_DATA:\n" + json.dumps(payload, ensure_ascii=False)
     )
+    response = None
     try:
         response = requests.post(
             HOSTMAN_AGENT_URL.format(access_id=access_id),
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-            json={"message": prompt}, timeout=(5, 45),
+            json={"message": prompt}, timeout=(5, 300),
         )
         response.raise_for_status()
         data = response.json()
         if isinstance(data, dict) and data.get("finish_reason") not in (None, "stop"):
-            raise AgentError("Kimi search response was incomplete")
-        return _parse_agent_json(data.get("message", data.get("response", data)) if isinstance(data, dict) else data)
-    except requests.RequestException:
-        raise AgentError("Kimi search request failed") from None
+            reason = data.get("finish_reason")
+            safe_reason = reason if isinstance(reason, str) and reason in {"length", "content_filter", "error"} else "other"
+            raise KimiSearchError("kimi_response_incomplete", finish_reason=safe_reason)
+        try:
+            return _parse_agent_json(data.get("message", data.get("response", data)) if isinstance(data, dict) else data)
+        except AgentError:
+            raise KimiSearchError("kimi_non_json_response") from None
+    except requests.Timeout:
+        raise KimiSearchError("kimi_timeout") from None
+    except requests.HTTPError as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if not isinstance(status, int):
+            candidate_status = getattr(response, "status_code", None)
+            status = candidate_status if isinstance(candidate_status, int) else None
+        code = "kimi_authentication" if status in (401, 403) else "kimi_rate_limited" if status == 429 else "kimi_upstream_http_error"
+        raise KimiSearchError(code, upstream_status=status) from None
     except ValueError:
-        raise AgentError("Kimi search returned invalid JSON") from None
+        raise KimiSearchError("kimi_invalid_http_json") from None
+    except requests.RequestException:
+        raise KimiSearchError("kimi_network_error") from None
 
 
 PILOT_LANGUAGE_POLICY_VERSION = 2
@@ -61,6 +76,15 @@ PILOT_LANGUAGE_POLICY_VERSION = 2
 
 class AgentError(RuntimeError):
     pass
+
+
+class KimiSearchError(AgentError):
+    """Safe structured failures; never retain raw response bodies or request URLs."""
+    def __init__(self, code, *, upstream_status=None, finish_reason=None):
+        super().__init__(code)
+        self.code = code
+        self.upstream_status = upstream_status
+        self.finish_reason = finish_reason
 
 
 def _parse_agent_json(candidate: Any) -> Dict[str, Any]:

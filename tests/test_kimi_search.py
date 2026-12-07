@@ -2,13 +2,14 @@
 import json
 import os
 import unittest
+from threading import Event, Thread
 from contextlib import ExitStack
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import requests
 import test_pilot_surveys as surveys
-from agent import AgentError, call_kimi_search_agent
+from agent import AgentError, KimiSearchError, call_kimi_search_agent
 from database import Base, SessionLocal, engine
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -137,6 +138,7 @@ class KimiAgentClientTests(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs['headers']['Authorization'], 'Bearer search-secret')
         self.assertNotIn('parent_message_id', post.call_args.kwargs['json'])
         self.assertIn('WEB SEARCH', post.call_args.kwargs['json']['message'])
+        self.assertEqual(post.call_args.kwargs['timeout'], (5, 300))
 
     def test_failure_messages_do_not_expose_credentials_or_provider_error_urls(self):
         with patch.dict(os.environ, {'HOSTMAN_AGENT_ACCESS_ID': 'normal', 'HOSTMAN_AGENT_BEARER_TOKEN': 'secret'}), \
@@ -144,6 +146,34 @@ class KimiAgentClientTests(unittest.TestCase):
             with self.assertRaises(AgentError) as error:
                 call_kimi_search_agent({})
         self.assertNotIn('secret', str(error.exception))
+        self.assertEqual(error.exception.code, 'kimi_timeout')
+
+    def test_auth_rate_limits_and_upstream_http_status_have_safe_distinct_codes(self):
+        for status, code in ((401, 'kimi_authentication'), (403, 'kimi_authentication'),
+                             (429, 'kimi_rate_limited'), (502, 'kimi_upstream_http_error')):
+            response = Mock(status_code=status)
+            response.raise_for_status.side_effect = requests.HTTPError('secret-url', response=response)
+            with patch.dict(os.environ, {'HOSTMAN_AGENT_ACCESS_ID': 'normal', 'HOSTMAN_AGENT_BEARER_TOKEN': 'secret'}), \
+                 patch('agent.requests.post', return_value=response):
+                with self.assertRaises(KimiSearchError) as error:
+                    call_kimi_search_agent({})
+            self.assertEqual(error.exception.code, code)
+            self.assertEqual(error.exception.upstream_status, status)
+            self.assertNotIn('secret', str(error.exception))
+
+    def test_json_transport_reply_format_and_truncation_are_distinct(self):
+        cases = ((ValueError('secret'), None, 'kimi_invalid_http_json'),
+                 (None, {'message': 'Not a JSON result'}, 'kimi_non_json_response'),
+                 (None, {'finish_reason': 'length'}, 'kimi_response_incomplete'))
+        for exception, data, code in cases:
+            response = Mock()
+            response.json.side_effect = exception
+            response.json.return_value = data
+            with patch.dict(os.environ, {'HOSTMAN_AGENT_ACCESS_ID': 'normal', 'HOSTMAN_AGENT_BEARER_TOKEN': 'secret'}), \
+                 patch('agent.requests.post', return_value=response):
+                with self.assertRaises(KimiSearchError) as error:
+                    call_kimi_search_agent({})
+            self.assertEqual(error.exception.code, code)
 
 
 class KimiRoutingTests(unittest.TestCase):
@@ -181,6 +211,7 @@ class KimiApiTests(unittest.TestCase):
         stack = ExitStack()
         stack.enter_context(patch.dict(os.environ, {'PILOT_KIMI_TEST_PARTICIPANTS': ''}))
         self.agent = stack.enter_context(patch('pilot_kimi_search.call_kimi_search_agent', return_value=response if response is not None else discovery()))
+        stack.enter_context(patch('pilot_price_progress._temporary_price_search', side_effect=HTTPException(503, 'test provisional unavailable')))
         stack.enter_context(patch('pilot_oracle.oracle_copy', return_value=(
             '- Lessive liquide XTRA | Pack | Utilisation | URL', 'kimi')))
         return stack
@@ -262,15 +293,79 @@ class KimiApiTests(unittest.TestCase):
                 r = self.client.post('/pilot/prices?provider=kimi'+mode, headers=self.headers,
                                      json={'brand': 'Xtra', 'country': 'fr'})
             if not mode:
-                self.assertEqual(r.status_code, 503, r.text)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()['status'], 'failed')
+                self.assertTrue(r.json()['message'])
             else:
                 status = self.client.get(r.json()['status_url'], headers=self.headers).json()
                 self.assertEqual(status['status'], 'failed')
+                self.assertTrue(status['message'])
             with SessionLocal() as db:
                 saved = db.query(PilotPriceSearch).filter_by(user_id=self.user_id).order_by(PilotPriceSearch.created_at.desc()).first()
                 self.assertEqual(saved.status, 'failed')
                 self.assertEqual(saved.result['diagnostics']['queries'][0]['error'], 'live_search_not_reported')
                 self.assertEqual(saved.result['diagnostics']['provider_routing']['reason'], 'explicit_request')
+
+    def test_timeout_keeps_a_specific_trace_and_current_language_failure_message(self):
+        for language, fragment in (('fr', 'trop de temps'), ('en', 'timed out')):
+            self.client.put('/pilot/preferences/message-language', headers=self.headers, json={'language': language})
+            with self.stubs():
+                self.agent.side_effect = KimiSearchError('kimi_timeout')
+                r = self.client.post('/pilot/prices?provider=kimi&progressive=true', headers=self.headers,
+                                     json={'brand': 'Xtra', 'country': 'fr'})
+            data = self.client.get(r.json()['status_url'], headers=self.headers).json()
+            self.assertEqual(data['status'], 'failed')
+            self.assertIn(fragment, data['message'])
+            self.assertEqual(data['diagnostics']['queries'][0]['error'], 'kimi_timeout')
+
+    def test_existing_status_url_serves_temporary_then_replacement_results(self):
+        import pilot_price_progress
+        from test_kimi_provisional_prices import result as price_result
+        provisional_saved, finish_kimi = Event(), Event()
+        state = {}
+        original_save = pilot_price_progress.save_progress
+        def save(search_id, status, payload):
+            original_save(search_id, status, payload)
+            if status == 'searching' and payload.get('temporary_results'):
+                state['search_id'] = search_id
+                provisional_saved.set()
+        def kimi(*a, **k):
+            if not finish_kimi.wait(5):
+                raise AssertionError('Kimi release signal missing')
+            return price_result('kimi')
+        def post():
+            try:
+                state['response'] = TestClient(app).post('/pilot/prices?provider=kimi&progressive=true',
+                    headers=self.headers, json={'brand': 'Xtra', 'country': 'fr'})
+            except Exception as exc:
+                state['exception'] = exc
+        with patch('pilot_price_progress.search_price_offers', side_effect=kimi), \
+             patch('pilot_price_progress._temporary_price_search', return_value=price_result('serpapi')), \
+             patch('pilot_price_progress.summarize_price_offers', side_effect=lambda r, *_: {
+                 **r, 'message': 'Kimi final', 'language_policy_version': 2, 'price_order_policy_version': 1}), \
+             patch('pilot_price_progress.save_progress', side_effect=save):
+            thread = Thread(target=post)
+            thread.start()
+            try:
+                self.assertTrue(provisional_saved.wait(5))
+                url = '/pilot/prices/' + state['search_id']
+                temporary = self.client.get(url, headers=self.headers).json()
+                self.assertEqual(temporary['status'], 'searching')
+                self.assertNotEqual(temporary['stage'], 'final')
+                self.assertTrue(temporary['temporary_results'])
+                self.assertEqual(temporary['diagnostics']['active_result_provider'], 'serpapi')
+                finish_kimi.set()
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+                self.assertNotIn('exception', state)
+                final = self.client.get(url, headers=self.headers).json()
+                self.assertEqual(final['status'], 'complete')
+                self.assertFalse(final['temporary_results'])
+                self.assertEqual(final['message'], 'Kimi final')
+                self.assertEqual(final['offers'][0]['title'], 'kimi Xtra lessive liquide')
+            finally:
+                finish_kimi.set()
+                thread.join(5)
 
 
 if __name__ == '__main__':

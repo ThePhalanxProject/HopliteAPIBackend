@@ -551,20 +551,29 @@ def search_prices(
     user_id = user.id
     language = message_language(db, user_id)
     selected_provider, routing = price_search_routing(user.participant_code, provider)
-    if progressive:
+    routing = {**routing, "execution_mode": "progressive" if progressive else "synchronous"}
+    if progressive or selected_provider == "kimi":
         now = datetime.now(timezone.utc)
         db.execute(delete(PilotPriceSearch).where(
             PilotPriceSearch.created_at < now - timedelta(hours=1)
         ))
         search = PilotPriceSearch(
             id=str(uuid4()), user_id=user_id, created_at=now, status="searching",
-            result={"diagnostics": {"provider": selected_provider, "provider_routing": routing}},
+            result={"reference_brand": query.brand, "country": query.country, "language": language,
+                    "primary_provider": selected_provider,
+                    "diagnostics": {"provider": selected_provider, "provider_routing": routing}},
         )
-        snapshot = {**price_search_snapshot(search, now), "language": language}
+        snapshot = {**price_search_snapshot(search, now, language=language), "language": language}
         db.add(search)
         db.commit()
-        tasks.add_task(run_price_search, snapshot["search_id"], query, language, provider=selected_provider, routing=routing)
-        return snapshot
+        if progressive:
+            tasks.add_task(run_price_search, snapshot["search_id"], query, language, provider=selected_provider, routing=routing)
+            return snapshot
+        # Synchronous callers retain their final-response contract. Provisional
+        # updates are still persisted; progressive clients receive them via GET.
+        run_price_search(snapshot["search_id"], query, language, provider=selected_provider, routing=routing)
+        db.expire(search)
+        return {**price_search_snapshot(search, datetime.now(timezone.utc), language=language), "language": language}
 
     scores = preference_scores(db, user_id, query.brand, query.country)
     db.rollback()
@@ -627,7 +636,7 @@ def read_price_search(
         search.status = "summarizing"
         db.commit()
         tasks.add_task(translate_price_search, search.id, language)
-    return {**price_search_snapshot(search, now), "language": language}
+    return {**price_search_snapshot(search, now, language=language), "language": language}
 
 
 class OfferInteraction(BaseModel):

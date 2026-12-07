@@ -44,9 +44,12 @@ def kimi_product_rows(brand, language, country, *, preferences=None):
     start = monotonic()
     try:
         result = call_kimi_search_agent(request)
-    except AgentError:
+    except AgentError as exc:
         query["elapsed_seconds"] = round(monotonic() - start, 3)
-        fail(502, "kimi_agent_unavailable", "Kimi web search is unavailable; check the search agent configuration")
+        code = getattr(exc, "code", "kimi_agent_unavailable")
+        query["upstream_status"] = getattr(exc, "upstream_status", None)
+        query["finish_reason"] = getattr(exc, "finish_reason", None)
+        fail(502, code, "Kimi web search is unavailable; check the search agent configuration")
     query["elapsed_seconds"] = round(monotonic() - start, 3)
     if not isinstance(result, dict) or result.get("web_search_performed") is not True:
         fail(503, "live_search_not_reported", "Kimi did not report a live web search; enable Web Search for the agent")

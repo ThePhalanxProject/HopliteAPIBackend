@@ -65,8 +65,10 @@ format or database schema changes are required for this experiment.
 
 The same authenticated `POST /pilot/prices` accepts an optional query parameter:
 `?provider=kimi` (or `?provider=kimi&progressive=true`). An explicit
-`?provider=serpapi` runs the existing provider for a comparison. Neither provider
-silently falls back to the other, so failures remain visible in the test trace.
+`?provider=serpapi` runs only the existing provider for a comparison. A Kimi-primary
+search runs both providers concurrently: SerpApi supplies temporary offers while
+Kimi performs the final search. Both sources and their failures remain visible
+in the test trace; temporary results are never labeled as final Kimi evidence.
 Each completed test is saved as a separate user-owned `pilot_price_searches` row.
 
 To opt additional accounts into testing from the installed application, set this
@@ -89,7 +91,10 @@ the explicit request override (if any), and the reason: `default_test_account`,
 `environment_opt_in`, `explicit_request`, `experiment_disabled`, or
 `default_serpapi`. Progressive searches store this while still `searching`, and
 retain it in completed and failed results. Both providers still send their offers
-to the existing Kimi summary task; `message_source=kimi` alone does not establish
+to the existing Kimi summary task for their final standalone results; provisional
+offers use the verified price formatter without another Kimi call. The routing
+trace also records `execution_mode` (`progressive` or `synchronous`).
+`message_source=kimi` alone does not establish
 which search provider ran.
 
 The experiment uses the existing Hostman native `/call` API. Enable **Web Search**
@@ -110,9 +115,41 @@ Kimi receives the brand, country-only location, English/French search phrases,
 the country retailer targets, request time and that account's stored retailer
 preference scores. It is instructed to search all targets and provide structured
 offers plus short source excerpts for the exact pack price and wash count.
-The request timeout is five seconds to connect and 45 seconds to read; normal
-Oracle summarization still follows. No SerpApi discovery, product evidence or
-homepage searches are used on this path.
+The Kimi request allows five seconds to connect and 300 seconds to read; normal
+Oracle summarization follows. It is no longer interrupted at 45 seconds. A
+separate SerpApi search runs concurrently for provisional offers and uses its
+existing timeouts, cache-refresh behavior, evidence checks and filters.
+
+For `progressive=true`, temporary offers and a localized provisional message are
+saved to the same search ID with `status: searching`, `temporary_results: true`
+and `search_phase: waiting_for_kimi`. The existing 5/15-second stages remain in
+use, and the snapshot stays nonfinal until Kimi finishes. Kimi-primary snapshots
+have a 600-second stale-job guard rather than the ordinary 120 seconds.
+Successful Kimi results replace the temporary list and message in one final
+write; they are not merged. A late SerpApi response cannot overwrite Kimi.
+
+`diagnostics.provider` identifies the requested primary provider (`kimi`), while
+`active_result_provider` identifies the current offers (`serpapi` or `kimi`).
+The provisional provider's trace is nested under `provisional_search`. If Kimi
+ultimately errors, available SerpApi offers are retained with an explanatory
+message and a complete fallback result, and `kimi_status: failed` records the
+failure. If both providers fail, a nonempty English/French error message is
+returned with `status: failed`. Historical failed snapshots also receive a
+localized message instead of null.
+
+Kimi failures now distinguish `kimi_timeout`, `kimi_not_configured`,
+`kimi_authentication`, `kimi_rate_limited`, `kimi_upstream_http_error`,
+`kimi_network_error`, `kimi_invalid_http_json`, `kimi_non_json_response` and
+`kimi_response_incomplete`. The query trace records a safe upstream HTTP status,
+finish reason when relevant, and elapsed seconds. It never saves raw provider
+error bodies, request URLs or credentials. Kimi test failures return the ordinary
+result fields with a visible localized message and `status: failed`; the search
+row remains failed even though the compatible response body is HTTP 200.
+
+Synchronous clients keep their final-response contract. They wait for completion;
+intermediate updates are observable through existing progressive status polling.
+A client that does not poll cannot display two separate results from one ordinary
+HTTP response. No request/body changes are needed for existing progressive clients.
 
 The backend checks exact-product source URLs, monetary excerpts, wash-count
 excerpts, brand, liquid product type, consumer exclusions and country. It then
