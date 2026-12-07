@@ -19,7 +19,7 @@ from pilot_language import account_language
 from pilot_rewards import ensure_reward_account, sync_reward_account
 from pilot_account_history import USAGE_POINTS, REFILL_POINTS, POINTS_PER_EURO, sync_cashback_history
 from pilot_preferences import preference_scores
-from pilot_price_provider import price_search_provider
+from pilot_price_provider import price_search_routing
 from pilot_price_progress import price_search_snapshot, run_price_search, translate_price_search
 from database import Base, SessionLocal, engine
 from models import PilotBurstRefillAlert, PilotMessagePreference, PilotOfferPreference, PilotPack, PilotPriceSearch, PilotRefillAlert, PilotRefillEvent, PilotRefillOracle, PilotRefillSurvey, PilotSession, PilotUsageEvent, PilotUsageOracle, PilotUser
@@ -550,7 +550,7 @@ def search_prices(
 ):
     user_id = user.id
     language = message_language(db, user_id)
-    selected_provider = price_search_provider(user.participant_code, provider)
+    selected_provider, routing = price_search_routing(user.participant_code, provider)
     if progressive:
         now = datetime.now(timezone.utc)
         db.execute(delete(PilotPriceSearch).where(
@@ -558,11 +558,12 @@ def search_prices(
         ))
         search = PilotPriceSearch(
             id=str(uuid4()), user_id=user_id, created_at=now, status="searching",
+            result={"diagnostics": {"provider": selected_provider, "provider_routing": routing}},
         )
         snapshot = {**price_search_snapshot(search, now), "language": language}
         db.add(search)
         db.commit()
-        tasks.add_task(run_price_search, snapshot["search_id"], query, language, provider=selected_provider)
+        tasks.add_task(run_price_search, snapshot["search_id"], query, language, provider=selected_provider, routing=routing)
         return snapshot
 
     scores = preference_scores(db, user_id, query.brand, query.country)
@@ -576,6 +577,7 @@ def search_prices(
     except HTTPException as exc:
         trace = getattr(exc, "diagnostics", None)
         if trace:
+            trace = {**trace, "provider_routing": routing}
             db.add(PilotPriceSearch(
                 id=str(uuid4()), user_id=user_id, created_at=datetime.now(timezone.utc),
                 status="failed", result={"reference_brand": query.brand, "country": query.country,
@@ -583,6 +585,7 @@ def search_prices(
             ))
             db.commit()
         raise
+    result = {**result, "diagnostics": {**result.get("diagnostics", {}), "provider_routing": routing}}
     search = PilotPriceSearch(
         id=str(uuid4()), user_id=user_id, created_at=datetime.now(timezone.utc),
         status="complete", result=result,

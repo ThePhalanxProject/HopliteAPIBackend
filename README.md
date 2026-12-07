@@ -57,7 +57,9 @@ The pilot endpoints do not send notifications.
 
 #### Backend-only Kimi search experiment
 
-The production default remains SerpApi. No Flutter/Primio code, request body,
+The production default remains SerpApi, with **SMOKE-A** enabled as the built-in
+Kimi test account. Its ordinary price requests use Kimi without an environment
+opt-in. No Flutter/Primio code, request body,
 bearer authentication, saved language preference, polling URL, price message
 format or database schema changes are required for this experiment.
 
@@ -67,17 +69,28 @@ The same authenticated `POST /pilot/prices` accepts an optional query parameter:
 silently falls back to the other, so failures remain visible in the test trace.
 Each completed test is saved as a separate user-owned `pilot_price_searches` row.
 
-To test directly from the installed application, set this **backend** environment
-variable to the participant codes to opt in, for example:
+To opt additional accounts into testing from the installed application, set this
+**backend** environment variable to their participant codes, for example:
 
 ```text
-PILOT_KIMI_TEST_PARTICIPANTS=SMOKE-A
+PILOT_KIMI_TEST_PARTICIPANTS=SMOKE-B
 ```
 
-Only that account's subsequent price requests use Kimi; other accounts continue
-using SerpApi. The app supplies the brand and country as before. Remove the code
-from this setting to restore the previous provider on the next price refresh.
-Old saved searches are not rerun or relabeled when the setting changes.
+SMOKE-A and those additional accounts' subsequent price requests use Kimi; other
+accounts continue using SerpApi. The app supplies the brand and country as before.
+Set `PILOT_KIMI_TEST_PARTICIPANTS=off` to disable the default test cohort and return
+ordinary requests to SerpApi. Explicit `?provider=serpapi` / `?provider=kimi`
+comparison requests still override the cohort. Removing an additional code
+returns that account to SerpApi; a missing/blank variable keeps SMOKE-A enabled.
+Old saved searches are not rerun or relabeled when routing changes.
+
+Each new search records `diagnostics.provider_routing` with the selected provider,
+the explicit request override (if any), and the reason: `default_test_account`,
+`environment_opt_in`, `explicit_request`, `experiment_disabled`, or
+`default_serpapi`. Progressive searches store this while still `searching`, and
+retain it in completed and failed results. Both providers still send their offers
+to the existing Kimi summary task; `message_source=kimi` alone does not establish
+which search provider ran.
 
 The experiment uses the existing Hostman native `/call` API. Enable **Web Search**
 for the search agent in Hostman: AI Services → Agents → the agent → Management →

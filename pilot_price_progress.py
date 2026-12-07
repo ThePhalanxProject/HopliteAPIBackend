@@ -56,7 +56,7 @@ def save_progress(search_id: str, status: str, result: dict | None = None) -> No
         ).values(**values))
 
 
-def run_price_search(search_id: str, query: PriceSearch, language: str, *, provider="serpapi") -> None:
+def run_price_search(search_id: str, query: PriceSearch, language: str, *, provider="serpapi", routing=None) -> None:
     with SessionLocal() as db:
         search = db.get(PilotPriceSearch, search_id)
         if search is None:
@@ -71,10 +71,14 @@ def run_price_search(search_id: str, query: PriceSearch, language: str, *, provi
     except Exception as exc:
         logger.warning("Pilot price search %s failed (%s)", search_id, type(exc).__name__)
         trace = getattr(exc, "diagnostics", None)
+        if trace and routing is not None:
+            trace = {**trace, "provider_routing": routing}
         save_progress(search_id, "failed", {"diagnostics": trace, "reference_brand": query.brand,
                                             "country": query.country} if trace else None)
         return
 
+    if routing is not None:
+        result = {**result, "diagnostics": {**result.get("diagnostics", {}), "provider_routing": routing}}
     if result["offers"]:
         save_progress(search_id, "summarizing", result)
     try:

@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from main import app
 from models import PilotPriceSearch, PilotUser
 from pilot_oracle import search_price_offers
-from pilot_price_provider import price_search_provider
+from pilot_price_provider import price_search_provider, price_search_routing
 
 CARREFOUR = 'https://www.carrefour.fr/p/lessive-liquide-total-4en1-x-tra-3178041363488'
 
@@ -146,6 +146,30 @@ class KimiAgentClientTests(unittest.TestCase):
         self.assertNotIn('secret', str(error.exception))
 
 
+class KimiRoutingTests(unittest.TestCase):
+    def test_smoke_a_defaults_to_kimi_without_runtime_opt_in(self):
+        for setting in ('', 'SMOKE-B'):
+            with patch.dict(os.environ, {'PILOT_KIMI_TEST_PARTICIPANTS': setting}):
+                provider, route = price_search_routing('SMOKE-A')
+                self.assertEqual(provider, 'kimi')
+                self.assertEqual(route['reason'], 'default_test_account')
+                self.assertEqual(price_search_provider('SMOKE-C'), 'serpapi')
+
+    def test_runtime_opt_ins_and_explicit_provider_comparisons_remain_supported(self):
+        with patch.dict(os.environ, {'PILOT_KIMI_TEST_PARTICIPANTS': 'SMOKE-B'}):
+            provider, route = price_search_routing('SMOKE-B')
+            self.assertEqual((provider, route['reason']), ('kimi', 'environment_opt_in'))
+            provider, route = price_search_routing('SMOKE-A', 'serpapi')
+            self.assertEqual((provider, route['reason']), ('serpapi', 'explicit_request'))
+            self.assertEqual(route['requested_provider'], 'serpapi')
+
+    def test_off_setting_disables_default_and_configured_cohort(self):
+        with patch.dict(os.environ, {'PILOT_KIMI_TEST_PARTICIPANTS': 'off'}):
+            provider, route = price_search_routing('SMOKE-A')
+            self.assertEqual((provider, route['reason']), ('serpapi', 'experiment_disabled'))
+            self.assertEqual(price_search_provider('SMOKE-B'), 'serpapi')
+
+
 class KimiApiTests(unittest.TestCase):
     def setUp(self):
         Base.metadata.drop_all(engine)
@@ -171,6 +195,7 @@ class KimiApiTests(unittest.TestCase):
             self.assertIn(key, data)
         self.assertIn('https://www.carrefour.fr/', data['message'])
         self.assertIn('Par utilisation', data['message'])
+        self.assertEqual(data['diagnostics']['provider_routing']['reason'], 'explicit_request')
         with SessionLocal() as db:
             saved = db.get(PilotPriceSearch, data['search_id'])
             self.assertEqual(saved.result['diagnostics']['provider'], 'kimi')
@@ -184,6 +209,7 @@ class KimiApiTests(unittest.TestCase):
         status = self.client.get(r.json()['status_url'], headers=self.headers)
         self.assertEqual(status.json()['status'], 'complete')
         self.assertEqual(status.json()['diagnostics']['provider'], 'kimi')
+        self.assertEqual(status.json()['diagnostics']['provider_routing']['reason'], 'explicit_request')
         self.assertEqual(self.client.get(r.json()['status_url']).status_code, 401)
         _, other = surveys.SurveyTests.account(self)
         self.assertEqual(self.client.get(r.json()['status_url'], headers=other).status_code, 404)
@@ -198,6 +224,21 @@ class KimiApiTests(unittest.TestCase):
             self.assertEqual(price_search_provider(code, 'serpapi'), 'serpapi')
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()['diagnostics']['provider'], 'kimi')
+
+    def test_smoke_a_ordinary_app_requests_use_kimi_in_both_execution_modes(self):
+        with SessionLocal.begin() as db:
+            db.get(PilotUser, self.user_id).participant_code = 'SMOKE-A'
+        for path in ('/pilot/prices', '/pilot/prices?progressive=true'):
+            with self.stubs():
+                r = self.client.post(path, headers=self.headers, json={'brand': 'Xtra', 'country': 'fr'})
+                self.assertEqual(r.status_code, 200, r.text)
+                data = r.json()
+                if 'progressive' in path:
+                    self.assertEqual(data['diagnostics']['provider_routing']['reason'], 'default_test_account')
+                    data = self.client.get(data['status_url'], headers=self.headers).json()
+                self.assertEqual(data['diagnostics']['provider'], 'kimi')
+                self.assertEqual(data['diagnostics']['provider_routing']['reason'], 'default_test_account')
+                self.agent.assert_called_once()
 
     def test_existing_select_event_is_reused_and_preferences_are_separate_per_user(self):
         with self.stubs():
@@ -229,6 +270,7 @@ class KimiApiTests(unittest.TestCase):
                 saved = db.query(PilotPriceSearch).filter_by(user_id=self.user_id).order_by(PilotPriceSearch.created_at.desc()).first()
                 self.assertEqual(saved.status, 'failed')
                 self.assertEqual(saved.result['diagnostics']['queries'][0]['error'], 'live_search_not_reported')
+                self.assertEqual(saved.result['diagnostics']['provider_routing']['reason'], 'explicit_request')
 
 
 if __name__ == '__main__':
