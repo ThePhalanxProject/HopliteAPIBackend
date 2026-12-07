@@ -6,7 +6,7 @@ import re
 from pilot_amazon import offer_identity
 from pilot_product_evidence import exact_price, wash_evidence
 
-LISTING_POLICY_VERSION = 2
+LISTING_POLICY_VERSION = 3
 NON_LIQUID = re.compile(r'\b(?:capsules?|pods|poudre|powder|tablets?|tablettes?|pastilles?)\b', re.I)
 TRACE_LISTING_REASONS = {None, 'missing_or_invalid_pack_price', 'missing_wash_count',
                          'ambiguous_wash_count', 'outlet_limit', 'result_limit', 'duplicate',
@@ -99,7 +99,10 @@ def summary_listings(result):
     def key(item):
         price = item.get('price_per_wash')
         known = isinstance(price, (float, int, Decimal)) and not isinstance(price, bool) and isfinite(price)
-        return (not known, not bool(item.get('listed_price')), item.get('currency') or '', Decimal(str(price)) if known else Decimal(0),
+        pack = exact_price(item.get('listed_price'))
+        tier = 0 if known and pack else 1 if pack else 2
+        value = Decimal(str(price)) if tier == 0 else Decimal(str(pack['extracted_price'])) if pack else Decimal(0)
+        return (tier, item.get('currency') or '', value,
                 str(item.get('retailer') or '').casefold(), str(item.get('title') or ''))
     displayed, counts = [], {}
     for listing in sorted(listings, key=key):
@@ -109,13 +112,13 @@ def summary_listings(result):
             continue
         counts[outlet] = counts.get(outlet, 0) + 1
         displayed.append(listing)
-    # Keep known per-wash prices sorted. For unrankable products, show each
-    # remaining outlet once before adding its second listing.
-    known = [o for o in displayed if o.get('price_per_wash') is not None]
-    covered = {offer_outlet_key(o, result.get('country', '')) for o in known}
+    # All listings with a pack price come before those without one. A pack
+    # price is still useful when no wash count allows a per-wash comparison.
+    priced = [o for o in displayed if exact_price(o.get('listed_price'))]
+    covered = {offer_outlet_key(o, result.get('country', '')) for o in priced}
     first, repeated = [], []
     for listing in displayed:
-        if listing.get('price_per_wash') is not None:
+        if exact_price(listing.get('listed_price')):
             continue
         outlet = offer_outlet_key(listing, result.get('country', ''))
         if outlet in covered:
@@ -123,7 +126,7 @@ def summary_listings(result):
         else:
             covered.add(outlet)
             first.append(listing)
-    return known + first + repeated
+    return priced + first + repeated
 
 
 def complete_listing_message(result, language):

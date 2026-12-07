@@ -70,13 +70,17 @@ def price_search_snapshot(search: PilotPriceSearch, now: datetime, *, language=N
     else:
         stage = "initial"
 
-    if primary == "kimi" and status in {"searching", "summarizing"} and result.get("temporary_results"):
+    if status in {"searching", "summarizing"}:
         selected_language = language or result.get("language", "en")
         offers = summary_listings(result)
-        notice = kimi_waiting_message(selected_language)
-        bullets, _ = shopping_message_with_urls(offers, None, selected_language)
-        result = {**result, "language": selected_language,
-                  "message": notice + "\n\n" + bullets if offers else notice}
+        if primary == "kimi" and result.get("temporary_results"):
+            notice = kimi_waiting_message(selected_language)
+        else:
+            notice = ("Je prépare votre résumé." if selected_language == "fr" else "I’m preparing your summary.")
+        if offers or primary == "kimi":
+            bullets, _ = shopping_message_with_urls(offers, None, selected_language)
+            result = {**result, "language": selected_language, 'summary_result_count': len(offers),
+                      "message": notice + "\n\n" + bullets if offers else notice}
 
     if status == "failed":
         code = next((q.get("error") for q in (result.get("diagnostics") or {}).get("queries", [])

@@ -142,12 +142,16 @@ the eligible/displayed counts and any omissions without an official outlet URL.
 The Oracle summary also includes matching product listings from every returned
 SerpApi outlet, including those without a usable pack price or wash count. These are stored separately as
 `serpapi_listings`; the existing `offers` comparison array keeps its numeric fields
-and outlet caps. Summary policy version 2 restores the same diversity limits in
+and outlet caps. Summary policy version 3 applies the same diversity limits in
 the message: one Amazon listing and at most two per other outlet, including
 incomplete listings. All matching search hits remain stored, but cannot flood
 the message with repeated Amazon offers. Known comparisons appear first in
-price order. For incomplete products, each remaining outlet appears once before
-its second listing, so missing price-per-wash data does not hide a retailer.
+price-per-wash order, then listings that have a pack price but no usable wash
+count. All priced listings appear before any unpriced listing, regardless of
+whether SerpApi or Kimi found them. Only the unpriced remainder is arranged so
+each remaining outlet appears once before its second listing. Missing wash-count
+data therefore does not hide a retailer or demote a stated pack price below an
+unpriced product.
 Missing pack prices read `price unavailable` / `prix indisponible`; missing
 prices per use read `unavailable` / `indisponible`. No values are invented.
 Wrong-brand, obvious non-liquid, multipack, business-only, unavailable and
@@ -156,10 +160,14 @@ is still required. Raw search snippets are never copied into the Oracle message.
 
 `summary_result_count` reports message coverage. The same compact selection is used
 for provisional messages, final summaries, Kimi failures and deadline fallback.
+Waiting snapshots for ordinary SerpApi-primary searches use the complete found
+listing set as well as Kimi-primary searches; they are no longer left with only
+the numeric comparison shortlist while the Oracle summary is pending.
 Completed older searches can recover these listings from their stored SerpApi
 candidate trace on the existing status GET, without another search/model call;
 the corrected message and listing policy version are persisted per account.
-Version 1 Amazon-heavy messages are also reformatted locally without paid calls.
+Version 1 Amazon-heavy and version 2 price-order messages are also reformatted
+locally without paid calls.
 Primio continues using the same message field and polling URL.
 
 The latest completed search for the same account, brand and country supplies

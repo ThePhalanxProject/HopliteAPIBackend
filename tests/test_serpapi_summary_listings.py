@@ -61,6 +61,56 @@ class SerpApiListingTests(unittest.TestCase):
             self.assertNotIn('None', final['message'])
             self.assertIn('https://www.auchan.fr/', final['message'])
 
+    def test_waiting_summary_includes_all_serpapi_outlets_for_both_primary_providers(self):
+        now = datetime.now(timezone.utc)
+        for provider in ('serpapi', 'kimi'):
+            for language in ('en', 'fr'):
+                for temporary in (False, True):
+                    data = {**raw_search(), 'primary_provider': provider, 'temporary_results': temporary,
+                            'message': 'Amazon only'}
+                    search = SimpleNamespace(id='search', status='summarizing',
+                        created_at=now-timedelta(seconds=16), result=data)
+                    snapshot = price_search_snapshot(search, now, language=language)
+                    self.assertEqual(snapshot['status'], 'summarizing')
+                    self.assertEqual(snapshot['summary_result_count'], 4)
+                    for retailer in ('Amazon.fr', 'Auchan', 'Carrefour', 'Intermarché'):
+                        self.assertIn('**'+retailer+'**', snapshot['message'])
+                    self.assertEqual(snapshot['message'].count('**Amazon.fr**'), 1)
+                    self.assertNotIn('My final refined', snapshot['message'])
+
+    def test_every_priced_listing_precedes_unpriced_even_for_an_already_covered_outlet(self):
+        data = raw_search()
+        full = {**data['serpapi_listings'][2], 'url': 'https://www.carrefour.fr/p/full',
+                'listed_price': 'EUR 15.00', 'wash_count': 50, 'price_per_wash': 0.3,
+                'comparison_available': True}
+        data['serpapi_listings'].append(full)
+        shown = summary_listings(data)
+        positions = {o['url']: i for i, o in enumerate(shown)}
+        pack_only = 'https://www.carrefour.fr/p/xtra'
+        self.assertLess(positions[pack_only], positions['https://www.auchan.fr/p/xtra'])
+        self.assertLess(positions[pack_only], positions['https://www.intermarche.com/produit/xtra'])
+        self.assertEqual([o['price_per_wash'] for o in shown if o.get('price_per_wash') is not None], [0.2, 0.3])
+        priced = [bool(o.get('listed_price')) for o in shown]
+        self.assertEqual(priced, sorted(priced, reverse=True))
+
+    def test_final_summary_preserves_priced_serpapi_listings_alongside_kimi_results(self):
+        data = merge_price_results(raw_search(), result('kimi'), 'fr')
+        with patch('pilot_oracle.oracle_copy', return_value=(None, 'fallback')):
+            final = summarize_price_offers(data, 'en', 'fr')
+        text = final['message']
+        self.assertIn('EUR **9.99**', text)
+        self.assertLess(text.index('**Carrefour**'), text.index('**Intermarché**'))
+        self.assertEqual(text.count('**Amazon.fr**'), 1)
+        self.assertLessEqual(text.count('**Auchan**'), 2)
+
+    def test_cached_version_two_price_priority_is_updated_without_paid_calls(self):
+        data = {**raw_search(), 'listing_policy_version': 2, 'message': 'Old price order'}
+        with patch('agent.requests.post') as agent:
+            final = complete_listing_message(data, 'en')
+        agent.assert_not_called()
+        self.assertEqual(final['listing_policy_version'], 3)
+        self.assertLess(final['message'].index('**Carrefour**'), final['message'].index('**Auchan**'))
+
     def test_missing_prices_and_counts_are_never_invented_and_exclusions_stay_excluded(self):
         data = rows()
         data += [dict(data[1], title='XTRA liquide 63 lavages', price='EUR 2.00 / L'),
@@ -113,7 +163,7 @@ class SerpApiListingTests(unittest.TestCase):
         with patch('agent.requests.post') as agent:
             final = complete_listing_message(data, 'en')
         agent.assert_not_called()
-        self.assertEqual(final['listing_policy_version'], 2)
+        self.assertEqual(final['listing_policy_version'], 3)
         self.assertEqual(final['summary_result_count'], 4)
         self.assertEqual(final['message'].count('**Amazon.fr**'), 1)
         self.assertIn('**Auchan**', final['message'])
@@ -180,7 +230,7 @@ class CachedSerpApiListingTests(unittest.TestCase):
         agent.assert_not_called()
         with SessionLocal() as db:
             stored = db.get(PilotPriceSearch, key).result
-            self.assertEqual(stored['listing_policy_version'], 2)
+            self.assertEqual(stored['listing_policy_version'], 3)
             self.assertEqual(len(stored['serpapi_listings']), 4)
 
     def test_existing_click_endpoint_accepts_a_displayed_incomplete_listing_with_account_isolation(self):
