@@ -12,6 +12,7 @@ from database import SessionLocal
 from models import PilotPriceSearch
 from pilot_language import account_language
 from pilot_preferences import preference_scores
+from pilot_kimi_scope import latest_search_seed, focused_search_context, merge_price_results, result_provider
 from pilot_price_errors import price_failure_message, price_failure_result
 from pilot_price_budget import PRICE_SEARCH_SECONDS, AgentCallAudit, price_agent_budget
 from pilot_price_messages import final_price_payload
@@ -34,7 +35,7 @@ def final_price_result(result, language, reason):
     trace = {**(result.get('diagnostics') or {}), 'finalized_reason': reason,
              'deadline_seconds': PRICE_SEARCH_SECONDS}
     if reason == 'deadline_150_seconds':
-        phase = 'summary' if trace.get('active_result_provider') == 'kimi' else 'search'
+        phase = 'summary' if result.get('summary_pending') or 'kimi' in (trace.get('active_result_provider') or '') else 'search'
         trace.update(deadline_phase=phase, kimi_status='summary_deadline' if phase == 'summary' else 'deadline_exceeded')
     code = next((q.get('error') for q in trace.get('queries', []) if isinstance(q, dict) and q.get('error')), None)
     payload = {**result, 'offers': offers, 'message': message or price_failure_message(language, 'kimi_timeout' if reason == 'deadline_150_seconds' else code),
@@ -120,8 +121,8 @@ def _temporary_price_search(query, language, scores):
             "price_order_policy_version": PRICE_ORDER_POLICY_VERSION}
 
 
-def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, budget_seconds=PRICE_SEARCH_SECONDS):
-    """Publish discovery and summary separately within one non-retrying budget."""
+def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, budget_seconds=PRICE_SEARCH_SECONDS, previous_search=None):
+    """Publish SerpApi first, then let Kimi fill only uncovered major chains."""
     started = monotonic()
     deadline = started + max(0, budget_seconds)
     audit = AgentCallAudit()
@@ -129,23 +130,24 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
     discovered = None
     errors = {}
     timings = {}
+    context = None
     latest = {"reference_brand": query.brand, "country": query.country, "language": language,
               "primary_provider": "kimi", "offers": [], "message": kimi_waiting_message(language),
               "message_source": "fallback", "temporary_results": True, "search_phase": "waiting_for_kimi"}
     pool = ThreadPoolExecutor(max_workers=2)
 
-    def discover():
+    def discover(context):
         with price_agent_budget(deadline, "search", audit):
             return search_price_offers(query.brand, language, query.city, query.country,
                                        refresh=query.refresh, postal_code=query.postal_code,
-                                       preferences=scores, provider="kimi")
+                                       preferences=scores, provider="kimi", search_context=context)
 
     def summarize(raw):
         with price_agent_budget(deadline, "summary", audit):
             return summarize_price_offers(raw, language, query.country)
 
     def stamped(raw, active=None, state="searching"):
-        trace = ((raw.get("diagnostics") if active == "kimi" else None) or (discovered or {}).get("diagnostics")
+        trace = ((raw.get("diagnostics") if discovered is not None else None) or (discovered or {}).get("diagnostics")
                  or getattr(errors.get("kimi"), "diagnostics", None) or {
                      "version": 2, "provider": "kimi",
                      "queries": [{"source": "Kimi", "engine": "hostman_agent_web_search", "status": state}],
@@ -159,6 +161,8 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
                  "billing_verification": "check_hostman_activity; missing_usage_is_unknown_not_zero"}
         if provisional is not None:
             trace["provisional_search"] = provisional.get("diagnostics", {})
+        if context is not None:
+            trace["search_scope"] = context
         if discovered is None and provisional is not None:
             trace["candidates"] = provisional.get("diagnostics", {}).get("candidates", [])
         if errors.get("kimi") is not None:
@@ -166,7 +170,7 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
         return {**raw, "primary_provider": "kimi", "diagnostics": trace}
 
     def finalize(reason):
-        active = "kimi" if discovered is not None else "serpapi" if provisional is not None else None
+        active = result_provider(latest) if discovered is not None else "serpapi" if provisional is not None else None
         state = "failed" if errors.get("kimi") else "summarizing" if discovered is not None else "searching"
         payload = stamped(latest, active, state)
         status, payload = final_price_result(payload, language, reason)
@@ -177,8 +181,7 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
         if budget_seconds <= 0:
             finalize("deadline_150_seconds")
             return
-        futures = {pool.submit(discover): "kimi",
-                   pool.submit(_temporary_price_search, query, language, scores): "serpapi"}
+        futures = {pool.submit(_temporary_price_search, query, language, scores): "serpapi"}
         while futures:
             remaining = deadline - monotonic()
             if remaining <= 0:
@@ -188,7 +191,7 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
             if not completed:
                 current = "summarizing" if discovered is not None else "searching"
                 save_progress(search_id, current, stamped(latest,
-                    "kimi" if discovered is not None else "serpapi" if provisional is not None else None, current))
+                    result_provider(latest) if discovered is not None else "serpapi" if provisional is not None else None, current))
                 continue
             future = next(iter(completed))
             provider = futures.pop(future)
@@ -204,13 +207,18 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
                 if provider == "kimi_summary":
                     finalize("kimi_summary_unavailable")
                     return
-                if provider == "kimi" and provisional is not None:
+                if provider == "kimi":
                     finalize("kimi_search_unavailable")
                     return
+                if provider == "serpapi":
+                    context = focused_search_context(query.country, previous_search=previous_search)
+                    timings["kimi_search_started_at_seconds"] = round(monotonic() - started, 3)
+                    futures[pool.submit(discover, context)] = "kimi"
                 continue
             if provider == "kimi":
                 discovered = raw
-                timings["kimi_search_seconds"] = round(monotonic() - started, 3)
+                raw = merge_price_results(provisional, raw, query.country, scores)
+                timings["kimi_search_seconds"] = round(monotonic() - started - timings["kimi_search_started_at_seconds"], 3)
                 offers = [o for o in raw.get("offers", []) if o.get("outlet_url")]
                 bullets, _ = shopping_message_with_urls(offers, None, language)
                 notice = ("J’ai trouvé des offres et je prépare votre résumé."
@@ -219,7 +227,7 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
                           "message_source": "fallback", "temporary_results": False, "summary_pending": True,
                           "search_phase": "summarizing_kimi", "language_policy_version": PILOT_LANGUAGE_POLICY_VERSION,
                           "price_order_policy_version": PRICE_ORDER_POLICY_VERSION}
-                save_progress(search_id, "summarizing", stamped(latest, "kimi", "summarizing"))
+                save_progress(search_id, "summarizing", stamped(latest, result_provider(latest), "summarizing"))
                 if deadline - monotonic() <= 1:
                     finalize("deadline_150_seconds")
                     return
@@ -228,19 +236,19 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
                 continue
             if provider == "kimi_summary":
                 timings["kimi_summary_seconds"] = round(monotonic() - started - timings["kimi_summary_started_at_seconds"], 3)
-                final = stamped(raw, "kimi", "complete")
+                final = stamped(raw, result_provider(raw), "complete")
                 save_progress(search_id, "complete", {**final, "temporary_results": False,
                     "summary_pending": False, "search_phase": "complete"})
                 return
             provisional = raw
-            if discovered is not None:
-                # The Kimi offers are already published; a late temporary result is audit-only.
-                continue
             latest = {**raw, "temporary_results": True, "search_phase": "waiting_for_kimi"}
             if errors.get("kimi") is not None:
                 finalize("kimi_search_unavailable")
                 return
+            context = focused_search_context(query.country, raw.get("offers", []), previous_search)
             save_progress(search_id, "searching", stamped(latest, "serpapi", "searching"))
+            timings["kimi_search_started_at_seconds"] = round(monotonic() - started, 3)
+            futures[pool.submit(discover, context)] = "kimi"
         finalize("no_results")
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
@@ -252,10 +260,11 @@ def run_price_search(search_id: str, query: PriceSearch, language: str, *, provi
         if search is None:
             return
         scores = preference_scores(db, search.user_id, query.brand, query.country)
+        previous_search = latest_search_seed(db, search.user_id, search_id, query.brand, query.country) if provider == "kimi" else None
         elapsed = (datetime.now(timezone.utc) - _to_utc(search.created_at)).total_seconds()
     if provider == "kimi":
         _run_kimi_with_provisional(search_id, query, language, scores, routing,
-                                    budget_seconds=max(0, PRICE_SEARCH_SECONDS - elapsed))
+                                    budget_seconds=max(0, PRICE_SEARCH_SECONDS - elapsed), previous_search=previous_search)
         return
     try:
         provider_options = {"provider": provider} if provider != "serpapi" else {}

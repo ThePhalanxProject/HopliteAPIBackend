@@ -707,10 +707,10 @@ def price_display_order(offer):
             (offer.get("retailer") or "").casefold(), offer.get("title") or "")
 
 
-def search_price_offers(brand, language, location, country, *, refresh=False, postal_code=None, preferences=None, provider="serpapi"):
+def search_price_offers(brand, language, location, country, *, refresh=False, postal_code=None, preferences=None, provider="serpapi", search_context=None):
     if provider == "kimi":
         from pilot_kimi_search import kimi_product_rows
-        rows, diagnostics = kimi_product_rows(brand, language, country, preferences=preferences)
+        rows, diagnostics = kimi_product_rows(brand, language, country, preferences=preferences, search_context=search_context)
         return select_price_offers(rows, brand, language, country, preferences=preferences, diagnostics=diagnostics)
     if provider != "serpapi":
         raise HTTPException(422, "Unsupported price search provider")
@@ -726,6 +726,67 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     rows = enrich_product_rows(rows, requested_brand, country, language=language, key=key,
                                refresh=refresh, diagnostics=diagnostics)
     return select_price_offers(rows, brand, language, country, preferences=preferences, diagnostics=diagnostics)
+
+
+def choose_price_offers(offers, country, preferences, diagnostics):
+    """Apply currency, coverage, diversity and ordering to validated offers."""
+    # Price ranking is meaningful only within a common currency.
+    currency = max((o["currency"] for o in offers), key=lambda c: sum(o["currency"] == c for o in offers), default=None)
+    def rank(offer):
+        return (
+            not major_retailer(offer["retailer"], country),
+            Decimal(str(offer["price_per_wash"])) / (1 + Decimal(str(min(
+                (preferences or {}).get(" ".join(brand_words(offer["retailer"] or "")), 0) * 0.05, 0.15
+            )))),
+            offer["price_per_wash"],
+        )
+    eligible = offers
+    ranked = sorted((o for o in offers if o["currency"] == currency), key=rank)
+    # First reserve the best eligible offer from Amazon and every local major
+    # outlet. A fixed five-result limit would hide chains in larger markets.
+    offers = []
+    outlet_counts = {}
+    for offer in ranked:
+        outlet = offer_outlet_key(offer, country)
+        if outlet_counts.get(outlet) or not (
+            outlet == "amazon" or major_retailer(offer["retailer"], country)
+        ):
+            continue
+        offers.append(offer)
+        outlet_counts[outlet] = 1
+    # Then add up to five remaining ranked offers, preserving the outlet caps.
+    extra_count = 0
+    for offer in ranked:
+        if offer in offers:
+            continue
+        outlet = offer_outlet_key(offer, country)
+        limit = 1 if outlet == "amazon" else 2
+        if outlet_counts.get(outlet, 0) >= limit:
+            continue
+        offers.append(offer)
+        outlet_counts[outlet] = outlet_counts.get(outlet, 0) + 1
+        extra_count += 1
+        if extra_count == 5:
+            break
+    # Coverage/preferences determine inclusion; displayed prices always ascend globally.
+    offers.sort(key=price_display_order)
+    diagnostics["comparison_currency"] = currency
+    selected = {o["_trace_index"] for o in offers}
+    for offer in eligible:
+        entry = diagnostics["candidates"][offer["_trace_index"]]
+        if offer["_trace_index"] in selected:
+            entry.update(decision="selected", reason=None)
+        elif offer["currency"] != currency:
+            entry.update(decision="rejected", reason="comparison_currency")
+        else:
+            outlet = offer_outlet_key(offer, country)
+            limit = 1 if outlet == "amazon" else 2
+            entry.update(decision="rejected", reason="outlet_limit" if outlet_counts.get(outlet, 0) >= limit else "result_limit")
+    for offer in offers:
+        offer.pop("_trace_index", None)
+        offer["price_per_wash"] = float(round(offer["price_per_wash"], 4))
+        offer["preference_score"] = (preferences or {}).get(" ".join(brand_words(offer["retailer"] or "")), 0)
+    return offers
 
 
 def select_price_offers(rows, brand, language, country, *, preferences=None, diagnostics=None):
@@ -801,62 +862,7 @@ def select_price_offers(rows, brand, language, country, *, preferences=None, dia
             "_trace_index": len(diagnostics["candidates"]) - 1,
         })
 
-    # Price ranking is meaningful only within a common currency.
-    currency = max((o["currency"] for o in offers), key=lambda c: sum(o["currency"] == c for o in offers), default=None)
-    def rank(offer):
-        return (
-            not major_retailer(offer["retailer"], country),
-            offer["price_per_wash"] / (1 + Decimal(str(min(
-                (preferences or {}).get(" ".join(brand_words(offer["retailer"] or "")), 0) * 0.05, 0.15
-            )))),
-            offer["price_per_wash"],
-        )
-    eligible = offers
-    ranked = sorted((o for o in offers if o["currency"] == currency), key=rank)
-    # First reserve the best eligible offer from Amazon and every local major
-    # outlet. A fixed five-result limit would hide chains in larger markets.
-    offers = []
-    outlet_counts = {}
-    for offer in ranked:
-        outlet = offer_outlet_key(offer, country)
-        if outlet_counts.get(outlet) or not (
-            outlet == "amazon" or major_retailer(offer["retailer"], country)
-        ):
-            continue
-        offers.append(offer)
-        outlet_counts[outlet] = 1
-    # Then add up to five remaining ranked offers, preserving the outlet caps.
-    extra_count = 0
-    for offer in ranked:
-        if offer in offers:
-            continue
-        outlet = offer_outlet_key(offer, country)
-        limit = 1 if outlet == "amazon" else 2
-        if outlet_counts.get(outlet, 0) >= limit:
-            continue
-        offers.append(offer)
-        outlet_counts[outlet] = outlet_counts.get(outlet, 0) + 1
-        extra_count += 1
-        if extra_count == 5:
-            break
-    # Coverage/preferences determine inclusion; displayed prices always ascend globally.
-    offers.sort(key=price_display_order)
-    diagnostics["comparison_currency"] = currency
-    selected = {o["_trace_index"] for o in offers}
-    for offer in eligible:
-        entry = diagnostics["candidates"][offer["_trace_index"]]
-        if offer["_trace_index"] in selected:
-            entry.update(decision="selected", reason=None)
-        elif offer["currency"] != currency:
-            entry.update(decision="rejected", reason="comparison_currency")
-        else:
-            outlet = offer_outlet_key(offer, country)
-            limit = 1 if outlet == "amazon" else 2
-            entry.update(decision="rejected", reason="outlet_limit" if outlet_counts.get(outlet, 0) >= limit else "result_limit")
-    for offer in offers:
-        offer.pop("_trace_index", None)
-        offer["price_per_wash"] = float(round(offer["price_per_wash"], 4))
-        offer["preference_score"] = (preferences or {}).get(" ".join(brand_words(offer["retailer"] or "")), 0)
+    offers = choose_price_offers(offers, country, preferences, diagnostics)
     result = {"location": location, "reference_brand": brand, "reference_volume_l": 1.5, "country": country, "language": language, "offers": offers, "diagnostics": diagnostics,
               "price_order_policy_version": PRICE_ORDER_POLICY_VERSION}
     return result

@@ -99,18 +99,20 @@ class KimiValidationTests(unittest.TestCase):
                 self.assertEqual(result['offers'], [])
                 self.assertEqual(result['diagnostics']['candidates'][0]['reason'], reason)
 
-    def test_backend_keeps_amazon_and_chain_caps_and_global_price_order(self):
+    def test_kimi_rejects_amazon_and_keeps_chain_caps_and_global_price_order(self):
         offers = [offer(link=CARREFOUR+f'?sku={i}', price=p) for i, p in enumerate((12, 9.99, 11))]
         offers += [offer('Amazon.fr', p, link=f'https://www.amazon.fr/dp/TEST00000{i}') for i, p in enumerate((8, 10))]
         result, _ = self.search(offers, preferences={'carrefour': 100})
-        self.assertEqual([o['retailer'] for o in result['offers']].count('Amazon.fr'), 1)
+        self.assertEqual([o['retailer'] for o in result['offers']].count('Amazon.fr'), 0)
+        self.assertTrue(any(c['reason'] == 'outside_requested_retailers' for c in result['diagnostics']['candidates']))
         self.assertEqual([o['retailer'] for o in result['offers']].count('Carrefour'), 2)
         amounts = [o['price_per_wash'] for o in result['offers']]
         self.assertEqual(amounts, sorted(amounts))
 
-    def test_unknown_consumer_retailer_with_matching_domain_can_remain(self):
+    def test_kimi_rejects_outlets_outside_the_country_major_chain_list(self):
         result, _ = self.search([offer('ShopExample', link='https://shopexample.fr/p/xtra-3178041363488')])
-        self.assertEqual(len(result['offers']), 1)
+        self.assertEqual(result['offers'], [])
+        self.assertEqual(result['diagnostics']['candidates'][0]['reason'], 'outside_requested_retailers')
 
     def test_malformed_fields_do_not_crash_request(self):
         for changes in ({'country': None}, {'country': []}, {'pack_price': True}, {'wash_count': True},
@@ -373,7 +375,7 @@ class KimiApiTests(unittest.TestCase):
         self.assertEqual(trace['provider_status'], 400)
         self.assertEqual(trace['upstream_detail'], 'Unsupported tool schema')
 
-    def test_existing_status_url_serves_temporary_then_replacement_results(self):
+    def test_existing_status_url_serves_temporary_then_combined_results(self):
         import pilot_price_progress
         from test_kimi_provisional_prices import result as price_result
         provisional_saved, finish_kimi = Event(), Event()
@@ -418,7 +420,8 @@ class KimiApiTests(unittest.TestCase):
                 self.assertFalse(final['temporary_results'])
                 self.assertTrue(final['message'].startswith('Voici le résultat final de ma recherche affinée:'))
                 self.assertTrue(final['message'].endswith('Kimi final'))
-                self.assertEqual(final['offers'][0]['title'], 'kimi Xtra lessive liquide')
+                self.assertEqual({o['title'] for o in final['offers']}, {'kimi Xtra lessive liquide', 'serpapi Xtra lessive liquide'})
+                self.assertEqual(final['diagnostics']['active_result_provider'], 'kimi+serpapi')
             finally:
                 finish_kimi.set()
                 thread.join(5)

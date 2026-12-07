@@ -12,28 +12,38 @@ from fastapi import HTTPException
 
 from agent import AgentError, call_kimi_search_agent
 from pilot_product_evidence import exact_price, official_url, same_product, text_prices, wash_evidence
+from pilot_kimi_scope import focused_search_context
 
 
-def kimi_product_rows(brand, language, country, *, preferences=None):
+def kimi_product_rows(brand, language, country, *, preferences=None, search_context=None):
     # Import at call time so both providers can share the same validation module.
     from pilot_amazon import country_location
-    from pilot_oracle import RETAIL_CHAINS, outlet_homepage, retailer_domains
+    from pilot_amazon import offer_identity
+    from pilot_oracle import outlet_homepage, retailer_domains, retail_chain_name
 
-    targets = ["Amazon", *RETAIL_CHAINS.get(country, ())]
+    context = focused_search_context(country) if search_context is None else search_context
+    targets = context['retailer_targets']
+    target_names = {t['retailer'] for t in targets}
+    known_ids = {offer_identity(url) for url in context.get('known_offer_urls', [])}
     queries = [f"{brand} liquid detergent", f"{brand} lessive liquide"]
     now = datetime.now(timezone.utc).isoformat()
     request = {
         "reference_brand": brand, "country": country, "location": country_location(country),
         "language": language, "requested_at": now, "queries": queries,
-        "retailer_targets": [{"retailer": name, "official_domains": list(retailer_domains(name, country))}
-                             for name in targets],
+        **context,
         "preference_scores": preferences or {},
     }
     query = {"source": "Kimi", "engine": "hostman_agent_web_search", "query": queries,
              "status": "searching"}
     diagnostics = {"version": 2, "provider": "kimi", "experimental": True, "country": country,
                    "requested_at": now, "queries": [query], "candidates": [],
+                   "search_scope": context,
                    "evidence_origin": "agent_reported_not_independently_verified"}
+
+    if not targets:
+        query.update(status="skipped", reason="no_uncovered_major_retailers", elapsed_seconds=0)
+        diagnostics['discovery_skipped'] = True
+        return [], diagnostics
 
     def fail(status, code, message):
         query.update(status="failed", error=code)
@@ -65,7 +75,7 @@ def kimi_product_rows(brand, language, country, *, preferences=None):
         and c["status"] in {"found", "not_found", "unavailable"}
     ] if isinstance(checks, list) else []
     offers = result.get("offers")
-    if not isinstance(offers, list) or len(offers) > 24:
+    if not isinstance(offers, list) or len(offers) > max(24, 2 * len(targets)):
         fail(502, "invalid_kimi_response", "Kimi returned an invalid offer list")
     query["raw_count"] = len(offers)
     rows = []
@@ -80,6 +90,10 @@ def kimi_product_rows(brand, language, country, *, preferences=None):
         price = exact_price(amount, currency) if isinstance(currency, str) else None
         if not isinstance(title, str) or not isinstance(retailer, str) or not title.strip() or not retailer.strip():
             reason = "missing_title_or_retailer"
+        if reason is None and retail_chain_name(retailer, country) not in target_names:
+            reason = "outside_requested_retailers"
+        if reason is None and isinstance(link, str) and offer_identity(link) in known_ids:
+            reason = "already_found_by_serpapi"
         homepage = outlet_homepage(retailer, country, (link,)) if reason is None else None
         domains = (retailer_domains(retailer, country) or (urlsplit(homepage).hostname,)) if homepage else ()
         if reason is None and (not domains or not official_url(link, domains)):

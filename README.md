@@ -66,8 +66,8 @@ format or database schema changes are required for this experiment.
 The same authenticated `POST /pilot/prices` accepts an optional query parameter:
 `?provider=kimi` (or `?provider=kimi&progressive=true`). An explicit
 `?provider=serpapi` runs only the existing provider for a comparison. A Kimi-primary
-search runs both providers concurrently: SerpApi supplies temporary offers while
-Kimi performs the final search. Both sources and their failures remain visible
+search publishes SerpApi offers first, then asks Kimi to fill uncovered major
+retailers in that country. Both sources and their failures remain visible
 in the test trace; temporary results are never labeled as final Kimi evidence.
 Each completed test is saved as a separate user-owned `pilot_price_searches` row.
 
@@ -107,19 +107,32 @@ prove a tool was executed from the native API's message-only reply.
 By default, the existing `HOSTMAN_AGENT_ACCESS_ID` and
 `HOSTMAN_AGENT_BEARER_TOKEN` are reused. For a separate search agent, configure
 `HOSTMAN_KIMI_SEARCH_ACCESS_ID` and `HOSTMAN_KIMI_SEARCH_BEARER_TOKEN` instead.
-Keep its model set to Kimi, enable Web Search and permit the relevant retailer
-domains (including Amazon). Search requests start new chats without a parent
-message ID. Stock and refill prompts retain their existing code path.
+Keep its model set to Kimi, enable Web Search and permit the relevant
+major-retailer domains. Kimi discovery never searches Amazon. Search requests
+start new chats without a parent message ID. Stock and refill prompts retain
+their existing code path.
 
 Kimi receives the brand, country-only location, English/French search phrases,
 the country retailer targets, request time and that account's stored retailer
-preference scores. It is instructed to search all targets and provide structured
-offers plus short source excerpts for the exact pack price and wash count.
+preference scores. It searches only the country's configured major retailers
+that lack a validated current SerpApi offer. Amazon and already covered chains
+are explicitly excluded; non-target offers are rejected by the backend too.
+Missing or rejected SerpApi candidates do not count as coverage.
+
+The latest completed search for the same account, brand and country supplies
+official product links as navigation hints for the remaining targets. Historical
+prices, messages and account credentials are not sent as search evidence, and
+historic offers are never copied into the new result. Kimi must obtain fresh
+pack-price and wash-count evidence. `diagnostics.search_scope` records targets,
+excluded retailers, known URLs and the seed search ID/links. If every major
+chain is already covered, or no country list exists, paid Kimi discovery is
+skipped (`no_uncovered_major_retailers`); final summarization can still run.
 The entire Kimi-primary price job has a **150-second wall-clock budget**, measured
 from search creation and shared by discovery and summary. The native search call
 has a 120-second read ceiling, further reduced by its remaining budget. The
-summary call uses only the remaining time. A separate SerpApi search runs
-concurrently for provisional offers, with its existing evidence checks and filters.
+summary call uses only the remaining time. SerpApi runs first, with its existing
+evidence checks and filters, so Kimi receives the actual current coverage.
+All phases share the same 150-second limit, including this initial search.
 Automatic full-search retries are disabled: one backend search attempt is made.
 Repeated matching progressive refreshes reuse the same in-progress account/
 brand/country/language search rather than starting duplicate paid agent work.
@@ -130,12 +143,15 @@ and `search_phase: waiting_for_kimi`. The existing 5/15-second stages remain in
 use, and the snapshot stays nonfinal until Kimi finishes or the 150-second limit.
 While discovery is active, the message is “I’m preparing more results—hang in there.” in English or
 “Je prépare d’autres résultats, encore un peu de patience.” in French. Existing
-temporary offers stay visible. As soon as Kimi discovery returns, its offers
-replace the temporary list with `status: summarizing`, `summary_pending: true`
+temporary offers stay visible. As soon as Kimi discovery returns, its verified
+additions are combined with current SerpApi offers with `status: summarizing`, `summary_pending: true`
 and `search_phase: summarizing_kimi`; the subsequent summary no longer hides a
 completed search. `timings_seconds` records discovery and summary separately.
-The final summary then replaces the pending message. Lists are not merged.
-A late SerpApi response cannot overwrite Kimi.
+The final summary then replaces the pending message. Combined results are
+deduplicated and use the existing currency, major-chain coverage and outlet-cap
+rules (one Amazon offer, at most two per other outlet), sorted globally by price
+per wash. An empty Kimi result keeps the current SerpApi offers. A late worker
+cannot overwrite a final result.
 
 At 150 seconds the available offers become final, including already returned
 Kimi offers if only the summary is delayed. No further paid summary is started.
@@ -153,7 +169,9 @@ failures do not claim final results. Existing completed messages receive the
 heading when fetched, without a new search or summary call.
 
 `diagnostics.provider` identifies the requested primary provider (`kimi`), while
-`active_result_provider` identifies the current offers (`serpapi` or `kimi`).
+`active_result_provider` identifies the current offers (`serpapi`, `kimi`, or
+`kimi+serpapi` for a combined result). Each combined offer has `search_provider`;
+`combined_selection.candidates` records the final inclusion/exclusion decisions.
 The provisional provider's trace is nested under `provisional_search`. If Kimi
 ultimately errors, available SerpApi offers are retained with an explanatory
 message and a complete fallback result, and `kimi_status: failed` records the

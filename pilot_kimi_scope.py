@@ -1,0 +1,94 @@
+"""Limit complementary Kimi discovery to uncovered local retail chains."""
+from copy import deepcopy
+
+from sqlalchemy import select
+
+from models import PilotPriceSearch
+from pilot_amazon import offer_identity
+from pilot_product_evidence import official_url
+
+
+def latest_search_seed(db, user_id, search_id, brand, country):
+    """Use only this account's latest matching completed search, without its prices."""
+    from pilot_oracle import brand_words
+
+    searches = db.scalars(select(PilotPriceSearch).where(
+        PilotPriceSearch.user_id == user_id,
+        PilotPriceSearch.id != search_id,
+        PilotPriceSearch.status == 'complete',
+        PilotPriceSearch.result['country'].as_string() == country,
+    ).order_by(PilotPriceSearch.created_at.desc(), PilotPriceSearch.id.desc()))
+    for search in searches:
+        result = search.result or {}
+        if (result.get('country') == country
+                and ''.join(brand_words(str(result.get('reference_brand') or ''))) == ''.join(brand_words(brand))):
+            return {'search_id': search.id, 'created_at': search.created_at.isoformat(),
+                    'offers': result.get('offers') or []}
+    return None
+
+
+def focused_search_context(country, current_offers=None, previous_search=None):
+    from pilot_oracle import RETAIL_CHAINS, retail_chain_name, retailer_domains
+
+    covered, known_urls = set(), []
+    for offer in current_offers or []:
+        chain = retail_chain_name(offer.get('retailer'), country)
+        link = offer.get('url')
+        if isinstance(link, str):
+            known_urls.append(link)
+        if chain and official_url(link, retailer_domains(chain, country)):
+            covered.add(chain)
+    targets = [{'retailer': chain, 'official_domains': list(retailer_domains(chain, country))}
+               for chain in RETAIL_CHAINS.get(country, ()) if chain not in covered]
+    target_names = {t['retailer'] for t in targets}
+    known_ids = {offer_identity(link) for link in known_urls}
+    seeds, seen = [], set()
+    for offer in (previous_search or {}).get('offers', []):
+        chain = retail_chain_name(offer.get('retailer'), country)
+        link = offer.get('url')
+        if chain not in target_names or not official_url(link, retailer_domains(chain, country)):
+            continue
+        identity = offer_identity(link)
+        if identity not in known_ids and identity not in seen:
+            seen.add(identity)
+            seeds.append({'retailer': chain, 'product_url': link})
+    return {
+        'retailer_targets': targets,
+        'excluded_retailers': ['Amazon', *[c for c in RETAIL_CHAINS.get(country, ()) if c in covered]],
+        'known_offer_urls': known_urls,
+        'previous_search': ({'search_id': previous_search['search_id'],
+                             'created_at': previous_search['created_at'],
+                             'seed_products': seeds[:2 * len(targets)]} if previous_search else None),
+    }
+
+
+def merge_price_results(provisional, discovered, country, preferences=None):
+    """Select across current, validated provider results; never reuse historic prices."""
+    from pilot_oracle import choose_price_offers
+
+    offers, seen = [], set()
+    selection = {'candidates': []}
+    for provider, result in (('serpapi', provisional), ('kimi', discovered)):
+        for original in (result or {}).get('offers', []):
+            if not original.get('outlet_url'):
+                continue
+            offer = deepcopy(original)
+            identity = offer_identity(offer['url'])
+            entry = {'source': provider, 'retailer': offer['retailer'], 'url': offer['url'],
+                     'title': offer['title'], 'decision': 'eligible', 'reason': None}
+            selection['candidates'].append(entry)
+            if identity in seen:
+                entry.update(decision='rejected', reason='duplicate')
+                continue
+            seen.add(identity)
+            offer.update(search_provider=provider, _trace_index=len(selection['candidates'])-1)
+            offers.append(offer)
+    offers = choose_price_offers(offers, country, preferences, selection)
+    return {**discovered, 'offers': offers,
+            'diagnostics': {**discovered.get('diagnostics', {}), 'combined_selection': selection}}
+
+
+def result_provider(result):
+    sources = {o.get('search_provider') for o in result.get('offers', [])}
+    sources.discard(None)
+    return '+'.join(p for p in ('kimi', 'serpapi') if p in sources) or None

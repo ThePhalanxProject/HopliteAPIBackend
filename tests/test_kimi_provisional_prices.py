@@ -1,4 +1,4 @@
-"""Concurrent provisional publication and final replacement use one writer."""
+"""SerpApi publication and complementary Kimi discovery use one writer."""
 import copy
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -13,12 +13,13 @@ from pilot_price_progress import _run_kimi_with_provisional, _temporary_price_se
 
 
 def result(provider, offers=True):
+    retailer, host = ('Auchan', 'www.auchan.fr') if provider == 'kimi' else ('Carrefour', 'www.carrefour.fr')
     return {'reference_brand': 'Xtra', 'country': 'fr', 'language': 'fr', 'location': 'France',
             'message': provider + ' offers', 'message_source': 'fallback',
             'diagnostics': {'provider': provider, 'queries': [{'source': provider, 'status': 'complete'}], 'candidates': []},
-            'offers': [{'title': provider + ' Xtra lessive liquide', 'retailer': 'Carrefour',
+            'offers': [{'title': provider + ' Xtra lessive liquide', 'retailer': retailer,
                         'listed_price': 'EUR 9.99', 'price_per_wash': 0.1586, 'currency': '€', 'wash_count': 63,
-                        'url': 'https://www.carrefour.fr/p/xtra', 'outlet_url': 'https://www.carrefour.fr/'}] if offers else []}
+                        'url': 'https://'+host+'/p/xtra', 'outlet_url': 'https://'+host+'/'}] if offers else []}
 
 
 def failure(code):
@@ -93,10 +94,13 @@ class KimiProvisionalTests(unittest.TestCase):
         self.assertEqual(kimi_waiting_message('en'), 'I’m preparing more results—hang in there.')
         self.assertEqual(kimi_waiting_message('fr'), 'Je prépare d’autres résultats, encore un peu de patience.')
 
-    def test_serpapi_publishes_while_kimi_waits_then_is_replaced_not_merged(self):
+    def test_serpapi_publishes_first_and_kimi_adds_missing_major_retailers(self):
         provisional_saved = Event()
         def kimi(*args, **kwargs):
             self.assertTrue(provisional_saved.wait(3), 'Kimi must not block provisional publication')
+            targets = kwargs['search_context']['retailer_targets']
+            self.assertNotIn('Carrefour', [t['retailer'] for t in targets])
+            self.assertNotIn('Amazon', [t['retailer'] for t in targets])
             return result('kimi')
         def saved(status, payload):
             if status == 'searching' and payload.get('temporary_results'):
@@ -108,24 +112,22 @@ class KimiProvisionalTests(unittest.TestCase):
         self.assertEqual(temporary['diagnostics']['active_result_provider'], 'serpapi')
         self.assertEqual(temporary['primary_provider'], 'kimi')
         self.assertFalse(final['temporary_results'])
-        self.assertEqual(final['diagnostics']['active_result_provider'], 'kimi')
-        self.assertEqual([o['title'] for o in final['offers']], ['kimi Xtra lessive liquide'])
+        self.assertEqual(final['diagnostics']['active_result_provider'], 'kimi+serpapi')
+        self.assertEqual({o['title'] for o in final['offers']}, {'kimi Xtra lessive liquide', 'serpapi Xtra lessive liquide'})
 
-    def test_late_serpapi_result_cannot_overwrite_kimi_final(self):
-        final_saved, temporary_finished, temporary_started = Event(), Event(), Event()
+    def test_kimi_is_not_started_until_current_serpapi_coverage_is_known(self):
+        events = []
         def temporary(*_):
-            temporary_started.set()
-            self.assertTrue(final_saved.wait(3))
-            temporary_finished.set()
+            events.append('serpapi')
             return result('serpapi')
         def kimi(*a, **k):
-            self.assertTrue(temporary_started.wait(3))
+            self.assertEqual(events, ['serpapi'])
+            events.append('kimi')
             return result('kimi')
-        records = self.run_search(kimi, temporary,
-                                  lambda status, _: final_saved.set() if status == 'complete' else None)
-        self.assertTrue(temporary_finished.wait(3))
-        self.assertEqual([status for status, _ in records], ['summarizing', 'complete'])
-        self.assertEqual(records[-1][1]['diagnostics']['active_result_provider'], 'kimi')
+        records = self.run_search(kimi, temporary)
+        self.assertEqual(events, ['serpapi', 'kimi'])
+        self.assertEqual([status for status, _ in records], ['searching', 'summarizing', 'complete'])
+        self.assertEqual(records[-1][1]['diagnostics']['active_result_provider'], 'kimi+serpapi')
 
     def test_kimi_failure_preserves_visible_provisional_offers(self):
         provisional_saved = Event()
@@ -156,7 +158,7 @@ class KimiProvisionalTests(unittest.TestCase):
         self.assertEqual(final['offers'], [])
         self.assertIn('trop de temps', final['message'])
 
-    def test_final_empty_kimi_result_replaces_provisional_offers(self):
+    def test_empty_kimi_result_preserves_serpapi_offers(self):
         saved = Event()
         def kimi(*a, **k):
             self.assertTrue(saved.wait(3))
@@ -164,7 +166,7 @@ class KimiProvisionalTests(unittest.TestCase):
         records = self.run_search(kimi, lambda *_: result('serpapi'),
                                   lambda status, _: saved.set() if status == 'searching' else None)
         self.assertEqual(records[-1][0], 'complete')
-        self.assertEqual(records[-1][1]['offers'], [])
+        self.assertEqual(records[-1][1]['offers'][0]['title'], 'serpapi Xtra lessive liquide')
         self.assertFalse(records[-1][1]['temporary_results'])
 
     def test_kimi_polling_keeps_waiting_until_150_seconds(self):
@@ -210,6 +212,23 @@ class KimiProvisionalTests(unittest.TestCase):
         self.assertEqual(records[-1][1]['diagnostics']['deadline_phase'], 'search')
         self.assertEqual(records[-1][1]['offers'][0]['title'], 'serpapi Xtra lessive liquide')
 
+    def test_serpapi_cannot_start_paid_kimi_work_after_the_shared_deadline(self):
+        released, finished = Event(), Event()
+        calls = []
+        def temporary(*_):
+            self.assertTrue(released.wait(3))
+            finished.set()
+            return result('serpapi')
+        def kimi(*a, **k):
+            calls.append(1)
+            return result('kimi')
+        records = self.run_search(kimi, temporary,
+            lambda status, _: released.set() if status in ('complete', 'failed') else None,
+            budget_seconds=0.05)
+        self.assertTrue(finished.wait(3))
+        self.assertEqual(calls, [])
+        self.assertEqual(records[-1][1]['diagnostics']['finalized_reason'], 'deadline_150_seconds')
+
     def test_completed_kimi_discovery_is_kept_if_summary_misses_deadline(self):
         released = Event()
         def summary(raw, *_):
@@ -220,7 +239,7 @@ class KimiProvisionalTests(unittest.TestCase):
             budget_seconds=0.05, summary=summary)
         self.assertTrue(any(status == 'summarizing' for status, _ in records))
         self.assertEqual(records[-1][1]['diagnostics']['deadline_phase'], 'summary')
-        self.assertEqual(records[-1][1]['offers'][0]['title'], 'kimi Xtra lessive liquide')
+        self.assertIn('kimi Xtra lessive liquide', [o['title'] for o in records[-1][1]['offers']])
         self.assertNotEqual(records[-1][1]['message'], 'Late summary')
 
 
