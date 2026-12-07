@@ -20,7 +20,8 @@ from pilot_rewards import ensure_reward_account, sync_reward_account
 from pilot_account_history import USAGE_POINTS, REFILL_POINTS, POINTS_PER_EURO, sync_cashback_history
 from pilot_preferences import preference_scores
 from pilot_price_provider import price_search_routing
-from pilot_price_progress import price_search_snapshot, run_price_search, translate_price_search, kimi_waiting_message
+from pilot_price_budget import PRICE_SEARCH_SECONDS
+from pilot_price_progress import price_search_snapshot, run_price_search, translate_price_search, kimi_waiting_message, final_price_result
 from database import Base, SessionLocal, engine
 from models import PilotBurstRefillAlert, PilotMessagePreference, PilotOfferPreference, PilotPack, PilotPriceSearch, PilotRefillAlert, PilotRefillEvent, PilotRefillOracle, PilotRefillSurvey, PilotSession, PilotUsageEvent, PilotUsageOracle, PilotUser
 
@@ -554,6 +555,21 @@ def search_prices(
     routing = {**routing, "execution_mode": "progressive" if progressive else "synchronous"}
     if progressive or selected_provider == "kimi":
         now = datetime.now(timezone.utc)
+        if progressive and selected_provider == "kimi":
+            # Serialize matching refreshes per account before starting paid work.
+            db.scalar(select(PilotUser.id).where(PilotUser.id == user_id).with_for_update())
+            active = db.scalars(select(PilotPriceSearch).where(
+                PilotPriceSearch.user_id == user_id,
+                PilotPriceSearch.status.in_(("searching", "summarizing")),
+                PilotPriceSearch.created_at > now - timedelta(seconds=PRICE_SEARCH_SECONDS),
+            ).order_by(PilotPriceSearch.created_at.desc()).limit(10))
+            for existing in active:
+                data = existing.result or {}
+                if (data.get("primary_provider") == "kimi"
+                        and str(data.get("reference_brand", "")).casefold() == query.brand.casefold()
+                        and data.get("country") == query.country and data.get("language") == language):
+                    return {**price_search_snapshot(existing, now, language=language), "language": language,
+                            "reused_search": True}
         db.execute(delete(PilotPriceSearch).where(
             PilotPriceSearch.created_at < now - timedelta(hours=1)
         ))
@@ -636,10 +652,21 @@ def read_price_search(
             "offers": sorted(search.result.get("offers", []), key=price_display_order),
             "message_source": None,
         }
-        search.status = "summarizing"
+        if (search.result.get("primary_provider") == "kimi"
+                and (now - _to_utc(search.created_at)).total_seconds() >= PRICE_SEARCH_SECONDS):
+            search.status, search.result = final_price_result(search.result, language,
+                (search.result.get("diagnostics") or {}).get("finalized_reason", "localized_cached_result"))
+            db.commit()
+        else:
+            search.status = "summarizing"
+            db.commit()
+            tasks.add_task(translate_price_search, search.id, language)
+    snapshot = price_search_snapshot(search, now, language=language)
+    if search.status in {"searching", "summarizing"} and snapshot["status"] in {"complete", "failed"}:
+        search.status = snapshot["status"]
+        search.result = {k: v for k, v in snapshot.items() if k not in {"search_id", "status_url", "status", "stage"}}
         db.commit()
-        tasks.add_task(translate_price_search, search.id, language)
-    return {**price_search_snapshot(search, now, language=language), "language": language}
+    return {**snapshot, "language": language}
 
 
 class OfferInteraction(BaseModel):

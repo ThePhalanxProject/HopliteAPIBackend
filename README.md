@@ -115,26 +115,35 @@ Kimi receives the brand, country-only location, English/French search phrases,
 the country retailer targets, request time and that account's stored retailer
 preference scores. It is instructed to search all targets and provide structured
 offers plus short source excerpts for the exact pack price and wash count.
-The Kimi request allows five seconds to connect and 300 seconds to read; normal
-Oracle summarization follows. It is no longer interrupted at 45 seconds. A
-separate SerpApi search runs concurrently for provisional offers and uses its
-existing timeouts, cache-refresh behavior, evidence checks and filters.
+The entire Kimi-primary price job has a **150-second wall-clock budget**, measured
+from search creation and shared by discovery and summary. The native search call
+has a 120-second read ceiling, further reduced by its remaining budget. The
+summary call uses only the remaining time. A separate SerpApi search runs
+concurrently for provisional offers, with its existing evidence checks and filters.
+Automatic full-search retries are disabled: one backend search attempt is made.
+Repeated matching progressive refreshes reuse the same in-progress account/
+brand/country/language search rather than starting duplicate paid agent work.
 
 For `progressive=true`, temporary offers and a localized provisional message are
 saved to the same search ID with `status: searching`, `temporary_results: true`
 and `search_phase: waiting_for_kimi`. The existing 5/15-second stages remain in
-use, and the snapshot stays nonfinal until Kimi finishes. Kimi-primary snapshots
-have a 1200-second stale-job guard rather than the ordinary 120 seconds. Temporary
-timeouts, network/rate-limit/upstream failures and unusable model replies are
-retried automatically, up to three Kimi attempts, with short 2/5-second delays.
-Each attempt retains the 300-second read allowance. While an attempt or retry is
-active, the message is “I’m preparing more results—hang in there.” in English or
+use, and the snapshot stays nonfinal until Kimi finishes or the 150-second limit.
+While discovery is active, the message is “I’m preparing more results—hang in there.” in English or
 “Je prépare d’autres résultats, encore un peu de patience.” in French. Existing
-temporary offers stay visible and the search remains nonfinal. The diagnostic
-`kimi_attempt` and `kimi_attempts` record the current attempt and earlier errors.
-Configuration/authentication failures do not pretend another attempt is running.
-Successful Kimi results replace the temporary list and message in one final
-write; they are not merged. A late SerpApi response cannot overwrite Kimi.
+temporary offers stay visible. As soon as Kimi discovery returns, its offers
+replace the temporary list with `status: summarizing`, `summary_pending: true`
+and `search_phase: summarizing_kimi`; the subsequent summary no longer hides a
+completed search. `timings_seconds` records discovery and summary separately.
+The final summary then replaces the pending message. Lists are not merged.
+A late SerpApi response cannot overwrite Kimi.
+
+At 150 seconds the available offers become final, including already returned
+Kimi offers if only the summary is delayed. No further paid summary is started.
+`finalized_reason: deadline_150_seconds` and `deadline_phase` identify the cutoff.
+Both worker execution and status polling enforce the same limit. Polling persists
+the final state, and completed/failed rows cannot be overwritten by late workers.
+Fetching an expired Kimi result in another language reformats its stored prices
+without another paid agent request.
 
 `diagnostics.provider` identifies the requested primary provider (`kimi`), while
 `active_result_provider` identifies the current offers (`serpapi` or `kimi`).
@@ -155,9 +164,8 @@ and provider errors in HTTP 400; the trace therefore also retains its documented
 and a short, redacted error message as `upstream_detail`. A valid provider request
 UUID is kept as `upstream_request_id` for support correlation. Full response bodies,
 request URLs, credentials, echoed prompts and validation input objects are not
-stored. When Hostman wraps a temporary provider 429/5xx in HTTP 400, retry behavior
-uses the inner status; actual validation/model/agent-setting rejections are not
-retried as if waiting would fix them. Kimi test failures return the ordinary
+stored. The inner provider status is retained when Hostman wraps it in HTTP 400;
+no HTTP error automatically restarts a full Kimi search. Kimi test failures return the ordinary
 result fields with a visible localized message and `status: failed`; the search
 row remains failed even though the compatible response body is HTTP 200.
 
@@ -165,6 +173,26 @@ Synchronous clients keep their final-response contract. They wait for completion
 intermediate updates are observable through existing progressive status polling.
 A client that does not poll cannot display two separate results from one ordinary
 HTTP response. No request/body changes are needed for existing progressive clients.
+
+#### Checking token consumption
+
+`diagnostics.kimi_calls` records each backend native-agent call's phase (`search`
+or `summary`), UTC start time, elapsed seconds, response status/ID when available,
+and provider-supplied usage counters **only if actually returned**. No prompts,
+credentials or guessed token counts are stored. `prompt_characters` is a character
+count, not a token or cost estimate. Missing usage is marked `usage_reported: false`,
+meaning unknown rather than zero. While running, call metadata is refreshed in
+the stored search approximately every five seconds; status GETs make no extra
+provider requests.
+
+The Hostman native response does not reliably expose billed usage. Inspect
+AI Services → Activity for the agent, time period, Requests, Tokens and Spend:
+https://hostman.com/docs/ai-services/usage-statistics/
+Input, output and reasoning tokens may be charged even when the app gets no
+usable result. A local timeout does not establish that the remote generation
+stopped or that usage was refunded. Native-agent request counts also do not
+describe all model/tool calls internal to Hostman's agent. Actual charges must be
+checked in Hostman's usage report; backend logs alone cannot quantify token loss.
 
 The backend checks exact-product source URLs, monetary excerpts, wash-count
 excerpts, brand, liquid product type, consumer exclusions and country. It then

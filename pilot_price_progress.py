@@ -2,8 +2,8 @@
 
 import logging
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from datetime import datetime
-from time import sleep
+from datetime import datetime, timezone
+from time import monotonic
 
 from sqlalchemy import update
 
@@ -13,12 +13,12 @@ from models import PilotPriceSearch
 from pilot_language import account_language
 from pilot_preferences import preference_scores
 from pilot_price_errors import price_failure_message, price_failure_result
+from pilot_price_budget import PRICE_SEARCH_SECONDS, AgentCallAudit, price_agent_budget
 from pilot_oracle import PriceSearch, search_price_offers, summarize_price_offers, price_display_order, shopping_message_with_urls, PRICE_ORDER_POLICY_VERSION, PILOT_LANGUAGE_POLICY_VERSION
 
 logger = logging.getLogger(__name__)
 
-KIMI_RETRY_DELAYS = (0, 2, 5)
-KIMI_SEARCH_DEADLINE_SECONDS = 1200
+KIMI_SEARCH_DEADLINE_SECONDS = PRICE_SEARCH_SECONDS
 
 
 def kimi_waiting_message(language):
@@ -26,19 +26,22 @@ def kimi_waiting_message(language):
             if language == "fr" else "I’m preparing more results—hang in there.")
 
 
-def _retryable_kimi_error(exc):
-    trace = getattr(exc, "diagnostics", None) or {}
-    for query in trace.get("queries", []):
-        if not isinstance(query, dict):
-            continue
-        code = query.get("error")
-        if code in {"kimi_timeout", "kimi_network_error", "kimi_rate_limited",
-                    "kimi_invalid_http_json", "kimi_non_json_response", "kimi_response_incomplete",
-                    "live_search_not_reported", "invalid_kimi_response"}:
-            return True
-        if code == "kimi_upstream_http_error" and query.get("provider_status", query.get("upstream_status")) in {None, 500, 502, 503, 504}:
-            return True
-    return False
+def final_price_result(result, language, reason):
+    """Finalize already available evidence without another paid agent request."""
+    offers = [o for o in result.get('offers', []) if o.get('outlet_url')]
+    message, _ = shopping_message_with_urls(offers, None, language)
+    trace = {**(result.get('diagnostics') or {}), 'finalized_reason': reason,
+             'deadline_seconds': PRICE_SEARCH_SECONDS}
+    if reason == 'deadline_150_seconds':
+        phase = 'summary' if trace.get('active_result_provider') == 'kimi' else 'search'
+        trace.update(deadline_phase=phase, kimi_status='summary_deadline' if phase == 'summary' else 'deadline_exceeded')
+    code = next((q.get('error') for q in trace.get('queries', []) if isinstance(q, dict) and q.get('error')), None)
+    payload = {**result, 'offers': offers, 'message': message or price_failure_message(language, 'kimi_timeout' if reason == 'deadline_150_seconds' else code),
+               'message_source': 'fallback', 'language': language, 'diagnostics': trace,
+               'temporary_results': False, 'summary_pending': False, 'search_phase': 'final',
+               'language_policy_version': PILOT_LANGUAGE_POLICY_VERSION,
+               'price_order_policy_version': PRICE_ORDER_POLICY_VERSION}
+    return ('complete' if offers else 'failed'), payload
 
 
 def price_search_snapshot(search: PilotPriceSearch, now: datetime, *, language=None) -> dict:
@@ -49,17 +52,8 @@ def price_search_snapshot(search: PilotPriceSearch, now: datetime, *, language=N
     primary = result.get("primary_provider") or (diagnostics.get("provider_routing") or {}).get("selected_provider") or diagnostics.get("provider")
     deadline = KIMI_SEARCH_DEADLINE_SECONDS if primary == "kimi" else 120
     if elapsed >= deadline and status in {"searching", "summarizing"}:
-        result = {**result, "offers": [offer for offer in result.get("offers", []) if offer.get("outlet_url")]}
-        status = "complete" if result["offers"] else "failed"
-        if status == "complete":
-            result = {**result, "message_source": "unavailable"}
-            if primary == "kimi":
-                notice = ("Voici les offres disponibles pour le moment. Relancez la recherche pour en obtenir davantage."
-                          if (language or result.get("language")) == "fr"
-                          else "Here are the offers available for now. Refresh prices to look for more.")
-                message = (result.get("message") or "").split("\n\n", 1)[-1]
-                result = {**result, "temporary_results": False, "search_phase": "timeout_fallback",
-                          "message": notice + ("\n\n" + message if message else "")}
+        status, result = final_price_result(result, language or result.get('language', 'en'),
+                                            'deadline_150_seconds' if primary == 'kimi' else 'stale_search')
 
     if status in {"complete", "failed"}:
         stage = "final"
@@ -103,7 +97,8 @@ def save_progress(search_id: str, status: str, result: dict | None = None) -> No
         values["result"] = result
     with SessionLocal.begin() as db:
         db.execute(update(PilotPriceSearch).where(
-            PilotPriceSearch.id == search_id
+            PilotPriceSearch.id == search_id,
+            PilotPriceSearch.status.in_(("searching", "summarizing")),
         ).values(**values))
 
 
@@ -120,113 +115,128 @@ def _temporary_price_search(query, language, scores):
             "price_order_policy_version": PRICE_ORDER_POLICY_VERSION}
 
 
-def _run_kimi_with_provisional(search_id, query, language, scores, routing):
-    """One coordinator owns writes, so a late temporary result cannot overwrite Kimi."""
+def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, budget_seconds=PRICE_SEARCH_SECONDS):
+    """Publish discovery and summary separately within one non-retrying budget."""
+    started = monotonic()
+    deadline = started + max(0, budget_seconds)
+    audit = AgentCallAudit()
     provisional = None
-    kimi_error = None
-    temporary_error = None
-    attempts = []
-    attempt_number = 1
+    discovered = None
+    errors = {}
+    timings = {}
+    latest = {"reference_brand": query.brand, "country": query.country, "language": language,
+              "primary_provider": "kimi", "offers": [], "message": kimi_waiting_message(language),
+              "message_source": "fallback", "temporary_results": True, "search_phase": "waiting_for_kimi"}
     pool = ThreadPoolExecutor(max_workers=2)
 
-    def kimi_search(attempt=1):
-        delay = KIMI_RETRY_DELAYS[attempt - 1]
-        if delay:
-            sleep(delay)
-        result = search_price_offers(query.brand, language, query.city, query.country,
-                                     refresh=query.refresh, postal_code=query.postal_code,
-                                     preferences=scores, provider="kimi")
-        try:
-            return summarize_price_offers(result, language, query.country)
-        except Exception as exc:
-            logger.warning("Pilot Kimi summary %s failed (%s)", search_id, type(exc).__name__)
-            offers = [o for o in result["offers"] if o.get("outlet_url")]
-            message, _ = shopping_message_with_urls(offers, None, language)
-            return {**result, "offers": offers, "message": message or price_failure_message(language),
-                    "message_source": "fallback", "language_policy_version": PILOT_LANGUAGE_POLICY_VERSION,
-                    "price_order_policy_version": PRICE_ORDER_POLICY_VERSION}
+    def discover():
+        with price_agent_budget(deadline, "search", audit):
+            return search_price_offers(query.brand, language, query.city, query.country,
+                                       refresh=query.refresh, postal_code=query.postal_code,
+                                       preferences=scores, provider="kimi")
 
-    futures = {pool.submit(kimi_search): "kimi",
-               pool.submit(_temporary_price_search, query, language, scores): "serpapi"}
+    def summarize(raw):
+        with price_agent_budget(deadline, "summary", audit):
+            return summarize_price_offers(raw, language, query.country)
 
-    def temporary_result(final=False):
-        trace = getattr(kimi_error, "diagnostics", None) or {
-            "version": 2, "provider": "kimi", "queries": [
-                {"source": "Kimi", "engine": "hostman_agent_web_search", "status": "searching"}],
-        }
+    def stamped(raw, active=None, state="searching"):
+        trace = ((raw.get("diagnostics") if active == "kimi" else None) or (discovered or {}).get("diagnostics")
+                 or getattr(errors.get("kimi"), "diagnostics", None) or {
+                     "version": 2, "provider": "kimi",
+                     "queries": [{"source": "Kimi", "engine": "hostman_agent_web_search", "status": state}],
+                 })
         trace = {**trace, "provider": "kimi", "provider_routing": routing,
-                 "active_result_provider": "serpapi", "kimi_status": "failed" if final else "retrying" if attempt_number > 1 else "searching",
-                 "kimi_attempt": attempt_number, "kimi_attempts": list(attempts),
-                 "provisional_search": provisional.get("diagnostics", {}),
-                 "candidates": provisional.get("diagnostics", {}).get("candidates", [])}
-        message = kimi_waiting_message(language) + "\n\n" + provisional["message"].split("\n\n", 1)[-1] if provisional["offers"] else kimi_waiting_message(language)
-        if final:
-            notice = ("Voici les offres disponibles pour le moment. Relancez la recherche pour en obtenir davantage."
-                      if language == "fr" else "Here are the offers available for now. Refresh prices to look for more.")
-            message = notice + "\n\n" + message.split("\n\n", 1)[-1] if provisional["offers"] else notice
-        return {**provisional, "message": message, "primary_provider": "kimi", "diagnostics": trace,
-                "temporary_results": not final, "search_phase": "fallback" if final else "waiting_for_kimi"}
+                 "active_result_provider": active, "kimi_status": state,
+                 "kimi_attempt": 1, "max_search_attempts": 1,
+                 "elapsed_seconds": round(monotonic() - started, 3),
+                 "deadline_seconds": PRICE_SEARCH_SECONDS, "timings_seconds": dict(timings),
+                 "kimi_calls": audit.snapshot(),
+                 "billing_verification": "check_hostman_activity; missing_usage_is_unknown_not_zero"}
+        if provisional is not None:
+            trace["provisional_search"] = provisional.get("diagnostics", {})
+        if discovered is None and provisional is not None:
+            trace["candidates"] = provisional.get("diagnostics", {}).get("candidates", [])
+        if errors.get("kimi") is not None:
+            trace["kimi_attempts"] = [{"attempt": 1, "diagnostics": getattr(errors["kimi"], "diagnostics", None)}]
+        return {**raw, "primary_provider": "kimi", "diagnostics": trace}
 
+    def finalize(reason):
+        active = "kimi" if discovered is not None else "serpapi" if provisional is not None else None
+        state = "failed" if errors.get("kimi") else "summarizing" if discovered is not None else "searching"
+        payload = stamped(latest, active, state)
+        status, payload = final_price_result(payload, language, reason)
+        save_progress(search_id, status, payload)
+
+    futures = {}
     try:
+        if budget_seconds <= 0:
+            finalize("deadline_150_seconds")
+            return
+        futures = {pool.submit(discover): "kimi",
+                   pool.submit(_temporary_price_search, query, language, scores): "serpapi"}
         while futures:
-            completed, _ = wait(futures, return_when=FIRST_COMPLETED)
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                finalize("deadline_150_seconds")
+                return
+            completed, _ = wait(futures, timeout=min(5, remaining), return_when=FIRST_COMPLETED)
+            if not completed:
+                current = "summarizing" if discovered is not None else "searching"
+                save_progress(search_id, current, stamped(latest,
+                    "kimi" if discovered is not None else "serpapi" if provisional is not None else None, current))
+                continue
             future = next(iter(completed))
             provider = futures.pop(future)
+            if monotonic() >= deadline:
+                finalize("deadline_150_seconds")
+                return
             try:
-                result = future.result()
+                raw = future.result()
             except Exception as exc:
                 logger.warning("Pilot price search %s %s phase failed (%s)", search_id, provider, type(exc).__name__)
-                if provider == "kimi":
-                    kimi_error = exc
-                    attempts.append({"attempt": attempt_number, "diagnostics": getattr(exc, "diagnostics", None)})
-                    if _retryable_kimi_error(exc) and attempt_number < len(KIMI_RETRY_DELAYS):
-                        attempt_number += 1
-                        futures[pool.submit(kimi_search, attempt_number)] = "kimi"
-                        if provisional is not None:
-                            save_progress(search_id, "searching", temporary_result())
-                        else:
-                            save_progress(search_id, "searching", {
-                                "reference_brand": query.brand, "country": query.country, "language": language,
-                                "primary_provider": "kimi", "offers": [], "temporary_results": True,
-                                "search_phase": "waiting_for_kimi", "message": kimi_waiting_message(language),
-                                "message_source": "fallback", "diagnostics": {
-                                    **(getattr(exc, "diagnostics", None) or {}),
-                                    "provider": "kimi", "provider_routing": routing, "kimi_status": "retrying",
-                                    "kimi_attempt": attempt_number, "kimi_attempts": list(attempts),
-                                },
-                            })
-                        continue
-                    if provisional is not None and provisional.get("offers"):
-                        save_progress(search_id, "complete", temporary_result(final=True))
-                        return
-                else:
-                    temporary_error = exc
+                errors[provider] = exc
+                timings[provider + "_finished_at_seconds"] = round(monotonic() - started, 3)
+                if provider == "kimi_summary":
+                    finalize("kimi_summary_unavailable")
+                    return
+                if provider == "kimi" and provisional is not None:
+                    finalize("kimi_search_unavailable")
+                    return
                 continue
             if provider == "kimi":
-                trace = {**result.get("diagnostics", {}), "provider_routing": routing,
-                         "active_result_provider": "kimi", "kimi_status": "complete",
-                         "kimi_attempt": attempt_number, "kimi_attempts": list(attempts)}
-                if provisional is not None:
-                    trace["provisional_search"] = provisional.get("diagnostics", {})
-                elif temporary_error is not None:
-                    trace["provisional_search"] = getattr(temporary_error, "diagnostics", None)
-                save_progress(search_id, "complete", {**result, "diagnostics": trace,
-                    "primary_provider": "kimi", "temporary_results": False, "search_phase": "complete"})
-                return
-            provisional = result
-            if kimi_error is not None and not any(name == "kimi" for name in futures.values()):
-                if provisional.get("offers"):
-                    save_progress(search_id, "complete", temporary_result(final=True))
+                discovered = raw
+                timings["kimi_search_seconds"] = round(monotonic() - started, 3)
+                offers = [o for o in raw.get("offers", []) if o.get("outlet_url")]
+                bullets, _ = shopping_message_with_urls(offers, None, language)
+                notice = ("J’ai trouvé des offres et je prépare votre résumé."
+                          if language == "fr" else "I’ve found offers and I’m preparing your summary.")
+                latest = {**raw, "offers": offers, "message": notice + "\n\n" + bullets if offers else notice,
+                          "message_source": "fallback", "temporary_results": False, "summary_pending": True,
+                          "search_phase": "summarizing_kimi", "language_policy_version": PILOT_LANGUAGE_POLICY_VERSION,
+                          "price_order_policy_version": PRICE_ORDER_POLICY_VERSION}
+                save_progress(search_id, "summarizing", stamped(latest, "kimi", "summarizing"))
+                if deadline - monotonic() <= 1:
+                    finalize("deadline_150_seconds")
                     return
-            else:
-                save_progress(search_id, "searching", temporary_result())
-        # Neither provider produced usable results; retain a visible localized error.
-        trace = {**(getattr(kimi_error, "diagnostics", None) or {}), "provider": "kimi",
-                 "provider_routing": routing, "kimi_status": "failed",
-                 "kimi_attempt": attempt_number, "kimi_attempts": list(attempts),
-                 "provisional_search": (provisional or {}).get("diagnostics") or getattr(temporary_error, "diagnostics", None)}
-        save_progress(search_id, "failed", {**price_failure_result(query.brand, query.country, language, trace),
-                                           "primary_provider": "kimi", "temporary_results": False})
+                timings["kimi_summary_started_at_seconds"] = round(monotonic() - started, 3)
+                futures[pool.submit(summarize, raw)] = "kimi_summary"
+                continue
+            if provider == "kimi_summary":
+                timings["kimi_summary_seconds"] = round(monotonic() - started - timings["kimi_summary_started_at_seconds"], 3)
+                final = stamped(raw, "kimi", "complete")
+                save_progress(search_id, "complete", {**final, "temporary_results": False,
+                    "summary_pending": False, "search_phase": "complete"})
+                return
+            provisional = raw
+            if discovered is not None:
+                # The Kimi offers are already published; a late temporary result is audit-only.
+                continue
+            latest = {**raw, "temporary_results": True, "search_phase": "waiting_for_kimi"}
+            if errors.get("kimi") is not None:
+                finalize("kimi_search_unavailable")
+                return
+            save_progress(search_id, "searching", stamped(latest, "serpapi", "searching"))
+        finalize("no_results")
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
@@ -237,8 +247,10 @@ def run_price_search(search_id: str, query: PriceSearch, language: str, *, provi
         if search is None:
             return
         scores = preference_scores(db, search.user_id, query.brand, query.country)
+        elapsed = (datetime.now(timezone.utc) - _to_utc(search.created_at)).total_seconds()
     if provider == "kimi":
-        _run_kimi_with_provisional(search_id, query, language, scores, routing)
+        _run_kimi_with_provisional(search_id, query, language, scores, routing,
+                                    budget_seconds=max(0, PRICE_SEARCH_SECONDS - elapsed))
         return
     try:
         provider_options = {"provider": provider} if provider != "serpapi" else {}

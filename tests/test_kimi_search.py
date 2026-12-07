@@ -6,6 +6,7 @@ from threading import Event, Thread
 from contextlib import ExitStack
 from unittest.mock import Mock, patch
 from uuid import uuid4
+from datetime import datetime, timedelta, timezone
 
 import requests
 import test_pilot_surveys as surveys
@@ -180,7 +181,7 @@ class KimiAgentClientTests(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs['headers']['Authorization'], 'Bearer search-secret')
         self.assertNotIn('parent_message_id', post.call_args.kwargs['json'])
         self.assertIn('WEB SEARCH', post.call_args.kwargs['json']['message'])
-        self.assertEqual(post.call_args.kwargs['timeout'], (5, 300))
+        self.assertEqual(post.call_args.kwargs['timeout'], (5, 120))
 
     def test_failure_messages_do_not_expose_credentials_or_provider_error_urls(self):
         with patch.dict(os.environ, {'HOSTMAN_AGENT_ACCESS_ID': 'normal', 'HOSTMAN_AGENT_BEARER_TOKEN': 'secret'}), \
@@ -251,7 +252,6 @@ class KimiApiTests(unittest.TestCase):
 
     def stubs(self, response=None):
         stack = ExitStack()
-        stack.enter_context(patch('pilot_price_progress.KIMI_RETRY_DELAYS', (0, 0, 0)))
         stack.enter_context(patch.dict(os.environ, {'PILOT_KIMI_TEST_PARTICIPANTS': ''}))
         self.agent = stack.enter_context(patch('pilot_kimi_search.call_kimi_search_agent', return_value=response if response is not None else discovery()))
         stack.enter_context(patch('pilot_price_progress._temporary_price_search', side_effect=HTTPException(503, 'test provisional unavailable')))
@@ -421,6 +421,54 @@ class KimiApiTests(unittest.TestCase):
             finally:
                 finish_kimi.set()
                 thread.join(5)
+
+    def test_repeated_progressive_refresh_reuses_active_job_without_another_agent_call(self):
+        key = str(uuid4())
+        with SessionLocal.begin() as db:
+            db.add(PilotPriceSearch(id=key, user_id=self.user_id, created_at=datetime.now(timezone.utc),
+                status='searching', result={'primary_provider': 'kimi', 'reference_brand': 'Xtra',
+                                           'country': 'fr', 'language': 'fr'}))
+        with self.stubs():
+            r = self.client.post('/pilot/prices?provider=kimi&progressive=true', headers=self.headers,
+                                 json={'brand': 'Xtra', 'country': 'fr', 'refresh': True})
+            self.agent.assert_not_called()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()['search_id'], key)
+        self.assertTrue(r.json()['reused_search'])
+        with SessionLocal() as db:
+            self.assertEqual(db.query(PilotPriceSearch).count(), 1)
+
+    def test_polling_persists_deadline_and_late_worker_cannot_replace_final_offers(self):
+        from test_kimi_provisional_prices import result as price_result
+        from pilot_price_progress import save_progress
+        key = str(uuid4())
+        with SessionLocal.begin() as db:
+            db.add(PilotPriceSearch(id=key, user_id=self.user_id,
+                created_at=datetime.now(timezone.utc)-timedelta(seconds=151), status='searching',
+                result={**price_result('serpapi'), 'primary_provider': 'kimi', 'temporary_results': True}))
+        r = self.client.get('/pilot/prices/'+key, headers=self.headers)
+        self.assertEqual(r.json()['status'], 'complete')
+        self.assertEqual(r.json()['stage'], 'final')
+        self.assertNotIn('prépare', r.json()['message'])
+        save_progress(key, 'complete', price_result('kimi'))
+        with SessionLocal() as db:
+            saved = db.get(PilotPriceSearch, key)
+            self.assertEqual(saved.status, 'complete')
+            self.assertEqual(saved.result['offers'][0]['title'], 'serpapi Xtra lessive liquide')
+
+    def test_expired_kimi_cache_localizes_without_starting_another_paid_summary(self):
+        from test_kimi_provisional_prices import result as price_result
+        key = str(uuid4())
+        with SessionLocal.begin() as db:
+            db.add(PilotPriceSearch(id=key, user_id=self.user_id,
+                created_at=datetime.now(timezone.utc)-timedelta(seconds=151), status='complete',
+                result={**price_result('kimi'), 'primary_provider': 'kimi'}))
+        self.client.put('/pilot/preferences/message-language', headers=self.headers, json={'language': 'en'})
+        with patch('pilot.translate_price_search') as paid_summary:
+            r = self.client.get('/pilot/prices/'+key, headers=self.headers)
+        paid_summary.assert_not_called()
+        self.assertEqual(r.json()['status'], 'complete')
+        self.assertIn('Per use', r.json()['message'])
 
 
 if __name__ == '__main__':

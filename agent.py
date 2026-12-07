@@ -4,6 +4,7 @@ import re
 from typing import Any, Dict, Optional
 
 import requests
+from pilot_price_budget import agent_request_timeout, start_agent_call, finish_agent_call, PriceSearchDeadlineExceeded
 
 
 HOSTMAN_AGENT_URL = "https://agent.hostman.com/api/v1/cloud-ai/agents/{access_id}/call"
@@ -89,11 +90,15 @@ def call_kimi_search_agent(payload):
         "BACKEND_DATA:\n" + json.dumps(payload, ensure_ascii=False)
     )
     response = None
+    data = None
+    audit_call = None
     try:
+        timeout = agent_request_timeout(120)
+        audit_call = start_agent_call(prompt)
         response = requests.post(
             HOSTMAN_AGENT_URL.format(access_id=access_id),
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-            json={"message": prompt}, timeout=(5, 300),
+            json={"message": prompt}, timeout=timeout,
         )
         response.raise_for_status()
         data = response.json()
@@ -105,7 +110,7 @@ def call_kimi_search_agent(payload):
             return _parse_agent_json(data.get("message", data.get("response", data)) if isinstance(data, dict) else data)
         except AgentError:
             raise KimiSearchError("kimi_non_json_response") from None
-    except requests.Timeout:
+    except (requests.Timeout, PriceSearchDeadlineExceeded):
         raise KimiSearchError("kimi_timeout") from None
     except requests.HTTPError as exc:
         status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -121,6 +126,8 @@ def call_kimi_search_agent(payload):
         raise KimiSearchError("kimi_invalid_http_json") from None
     except requests.RequestException:
         raise KimiSearchError("kimi_network_error") from None
+    finally:
+        finish_agent_call(audit_call, response, data)
 
 
 PILOT_LANGUAGE_POLICY_VERSION = 2
@@ -336,16 +343,21 @@ def call_hoplite_agent(payload: Dict[str, Any], test_mode: bool = False, app_mod
             f"{language_rule}{instruction}\n\nBACKEND_DATA:\n{json.dumps(payload, default=str)}"
         )
 
+    response = None
+    data = None
+    audit_call = None
     try:
+        timeout = agent_request_timeout(60)
+        audit_call = start_agent_call(prompt)
         response = requests.post(
             url,
             headers={"Authorization": f"Bearer {bearer_token}", "Content-Type": "application/json"},
             json={"message": prompt},
-            timeout=(5, 60),
+            timeout=timeout,
         )
         response.raise_for_status()
         data = response.json()
-    except requests.Timeout as exc:
+    except (requests.Timeout, PriceSearchDeadlineExceeded) as exc:
         raise AgentError("Hostman agent request timed out") from exc
     except requests.HTTPError as exc:
         raise AgentError(f"Hostman agent returned HTTP {response.status_code}") from exc
@@ -353,6 +365,8 @@ def call_hoplite_agent(payload: Dict[str, Any], test_mode: bool = False, app_mod
         raise AgentError("Hostman agent request failed") from exc
     except ValueError as exc:
         raise AgentError("Hostman agent returned an invalid HTTP response body") from exc
+    finally:
+        finish_agent_call(audit_call, response, data)
 
     candidate = data.get("message", data.get("response", data)) if isinstance(data, dict) else data
     try:
