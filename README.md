@@ -145,6 +145,13 @@ the final state, and completed/failed rows cannot be overwritten by late workers
 Fetching an expired Kimi result in another language reformats its stored prices
 without another paid agent request.
 
+Completed price messages start with `My final refined search is the below:`
+in English, or `Voici le résultat final de ma recherche affinée:` in French,
+regardless of whether the offers came from Kimi or SerpApi. This includes
+available offers finalized at the deadline. Pending messages and technical
+failures do not claim final results. Existing completed messages receive the
+heading when fetched, without a new search or summary call.
+
 `diagnostics.provider` identifies the requested primary provider (`kimi`), while
 `active_result_provider` identifies the current offers (`serpapi` or `kimi`).
 The provisional provider's trace is nested under `provisional_search`. If Kimi

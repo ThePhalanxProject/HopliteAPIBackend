@@ -14,6 +14,7 @@ from pilot_language import account_language
 from pilot_preferences import preference_scores
 from pilot_price_errors import price_failure_message, price_failure_result
 from pilot_price_budget import PRICE_SEARCH_SECONDS, AgentCallAudit, price_agent_budget
+from pilot_price_messages import final_price_payload
 from pilot_oracle import PriceSearch, search_price_offers, summarize_price_offers, price_display_order, shopping_message_with_urls, PRICE_ORDER_POLICY_VERSION, PILOT_LANGUAGE_POLICY_VERSION
 
 logger = logging.getLogger(__name__)
@@ -41,7 +42,7 @@ def final_price_result(result, language, reason):
                'temporary_results': False, 'summary_pending': False, 'search_phase': 'final',
                'language_policy_version': PILOT_LANGUAGE_POLICY_VERSION,
                'price_order_policy_version': PRICE_ORDER_POLICY_VERSION}
-    return ('complete' if offers else 'failed'), payload
+    return ('complete', final_price_payload(payload, language)) if offers else ('failed', payload)
 
 
 def price_search_snapshot(search: PilotPriceSearch, now: datetime, *, language=None) -> dict:
@@ -78,6 +79,8 @@ def price_search_snapshot(search: PilotPriceSearch, now: datetime, *, language=N
         selected_language = language or result.get("language", "en")
         result = {**result, "language": selected_language, "message": price_failure_message(selected_language, code),
                   "message_source": "unavailable"}
+    if status == "complete":
+        result = final_price_payload(result, language or result.get("language", "en"))
 
     return {
         "search_id": search.id,
@@ -94,6 +97,8 @@ def price_search_snapshot(search: PilotPriceSearch, now: datetime, *, language=N
 def save_progress(search_id: str, status: str, result: dict | None = None) -> None:
     values = {"status": status}
     if result is not None:
+        if status == "complete":
+            result = final_price_payload(result, result.get("language", "en"))
         values["result"] = result
     with SessionLocal.begin() as db:
         db.execute(update(PilotPriceSearch).where(

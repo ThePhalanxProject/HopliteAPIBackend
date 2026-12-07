@@ -666,6 +666,10 @@ def read_price_search(
         search.status = snapshot["status"]
         search.result = {k: v for k, v in snapshot.items() if k not in {"search_id", "status_url", "status", "stage"}}
         db.commit()
+    elif search.status == "complete" and snapshot.get("message") != (search.result or {}).get("message"):
+        search.result = {**(search.result or {}), "message": snapshot.get("message"),
+                         "final_message_policy_version": snapshot.get("final_message_policy_version")}
+        db.commit()
     return {**snapshot, "language": language}
 
 

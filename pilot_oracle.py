@@ -16,6 +16,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from agent import AgentError, PILOT_LANGUAGE_POLICY_VERSION, call_hoplite_agent
+from pilot_price_messages import final_price_payload
 from pilot_product_evidence import SEARCH_TIMEOUT, WASH_COUNT, wash_evidence, official_url, retailer_site_results, fetch_product_details, lookup_indexed_product, provider_results, provider_failure
 from pilot_amazon import AMAZON_MARKETPLACES, DIRECT_AMAZON_DOMAINS, country_location, detergent_query, amazon_domain, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
 
@@ -907,7 +908,7 @@ def summarize_price_offers(result, language, country):
             if language == "fr"
             else f"I couldn’t find any {brand} offers matching your search in {location} ({country.upper()})."
         )
-        return {**result, "message": message, "message_source": "fallback"}
+        return final_price_payload({**result, "message": message, "message_source": "fallback"}, language)
 
     message, source = oracle_copy(
         {
@@ -931,10 +932,10 @@ def summarize_price_offers(result, language, country):
         None,
     )
     message, used_kimi_names = shopping_message_with_urls(offers, message, language)
-    return {
+    return final_price_payload({
         **result, "message": message,
         "message_source": source if used_kimi_names else "fallback",
-    }
+    }, language)
 
 
 def pilot_prices(brand, language, location, country, *, refresh=False, postal_code=None, preferences=None, provider="serpapi"):

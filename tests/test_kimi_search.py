@@ -416,7 +416,8 @@ class KimiApiTests(unittest.TestCase):
                 final = self.client.get(url, headers=self.headers).json()
                 self.assertEqual(final['status'], 'complete')
                 self.assertFalse(final['temporary_results'])
-                self.assertEqual(final['message'], 'Kimi final')
+                self.assertTrue(final['message'].startswith('Voici le résultat final de ma recherche affinée:'))
+                self.assertTrue(final['message'].endswith('Kimi final'))
                 self.assertEqual(final['offers'][0]['title'], 'kimi Xtra lessive liquide')
             finally:
                 finish_kimi.set()
