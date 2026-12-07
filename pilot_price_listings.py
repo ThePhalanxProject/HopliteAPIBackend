@@ -6,14 +6,20 @@ import re
 from pilot_amazon import offer_identity
 from pilot_product_evidence import exact_price, wash_evidence
 
-LISTING_POLICY_VERSION = 3
+LISTING_POLICY_VERSION = 4
 NON_LIQUID = re.compile(r'\b(?:capsules?|pods|poudre|powder|tablets?|tablettes?|pastilles?)\b', re.I)
 TRACE_LISTING_REASONS = {None, 'missing_or_invalid_pack_price', 'missing_wash_count',
                          'ambiguous_wash_count', 'outlet_limit', 'result_limit', 'duplicate',
                          'missing_currency', 'comparison_currency'}
 
 
-def collect_serpapi_listings(rows, brand, country):
+def price_status(item):
+    """An agent assertion is not independent product-page verification."""
+    source = item.get('price_source', item.get('_price_source'))
+    return 'retailer_page' if source == 'official_product_details' else 'indicative'
+
+
+def collect_search_listings(rows, brand, country, *, provider='serpapi'):
     from pilot_oracle import (MULTIPACK, matches_brand, brand_words, consumer_offer,
                               conflicts_with_country, amazon_country_conflict, outlet_homepage)
 
@@ -45,14 +51,21 @@ def collect_serpapi_listings(rows, brand, country):
         currency = {'EUR': '€', 'GBP': '£', 'USD': 'US$'}.get(currency, currency)
         counts, evidence_source = wash_evidence(row)
         washes = next(iter(counts)) if len(counts) == 1 else None
-        per_wash = float(round(Decimal(str(amount))/washes, 4)) if amount and washes else None
+        uncertain = row.get('_variant_uncertain') is True
+        per_wash = float(round(Decimal(str(amount))/washes, 4)) if amount and washes and not uncertain else None
         listings.append({'title': title, 'retailer': retailer, 'url': link, 'outlet_url': homepage,
                          'listed_price': price['price'] if price else None, 'currency': currency,
                          'wash_count': washes, 'price_per_wash': per_wash,
-                         'wash_count_source': evidence_source, 'search_provider': 'serpapi',
+                         'wash_count_source': evidence_source, 'search_provider': provider,
                          'price_source': row.get('_price_source', 'shopping_result'),
+                         'price_status': price_status(row),
+                         'variant_match': 'uncertain' if uncertain else 'same_pack',
                          'comparison_available': per_wash is not None})
     return listings
+
+
+def collect_serpapi_listings(rows, brand, country):
+    return collect_search_listings(rows, brand, country, provider='serpapi')
 
 
 def with_serpapi_listings(result):
@@ -87,12 +100,19 @@ def summary_listings(result):
     result = with_serpapi_listings(result)
     listings, seen = [], set()
     # Prefer the validated comparison if it describes the same product URL.
-    for listing in [*result.get('offers', []), *result.get('serpapi_listings', [])]:
+    for listing in [*result.get('offers', []), *result.get('serpapi_listings', []), *result.get('kimi_listings', [])]:
+        listing = {**listing, 'price_status': price_status(listing)}
         title = str(listing.get('title') or '')
         if not listing.get('outlet_url') or MULTIPACK.search(title) or NON_LIQUID.search(title):
             continue
         identity = offer_identity(listing.get('url'))
         if identity in seen:
+            previous = next(o for o in listings if offer_identity(o.get('url')) == identity)
+            def quality(item):
+                return (item.get('price_per_wash') is not None, bool(exact_price(item.get('listed_price'))),
+                        price_status(item) == 'retailer_page')
+            if quality(listing) > quality(previous):
+                listings[listings.index(previous)] = listing
             continue
         seen.add(identity)
         listings.append(listing)
@@ -137,7 +157,7 @@ def complete_listing_message(result, language):
     if result.get('listing_policy_version') == LISTING_POLICY_VERSION:
         return final_price_payload(result, language)
     listings = summary_listings(result)
-    if listings and result.get('serpapi_listings'):
+    if listings:
         message, _ = shopping_message_with_urls(listings, None, language)
         result = {**result, 'message': message, 'message_source': 'fallback',
                   'listing_policy_version': LISTING_POLICY_VERSION, 'summary_result_count': len(listings)}

@@ -23,7 +23,7 @@ def latest_search_seed(db, user_id, search_id, brand, country):
         if (result.get('country') == country
                 and ''.join(brand_words(str(result.get('reference_brand') or ''))) == ''.join(brand_words(brand))):
             return {'search_id': search.id, 'created_at': search.created_at.isoformat(),
-                    'offers': result.get('offers') or []}
+                    'offers': [*result.get('offers', []), *result.get('serpapi_listings', []), *result.get('kimi_listings', [])]}
     return None
 
 
@@ -95,6 +95,8 @@ def merge_price_results(provisional, discovered, country, preferences=None):
 
 
 def result_provider(result):
-    sources = {o.get('search_provider') for o in [*result.get('offers', []), *result.get('serpapi_listings', [])]}
+    from pilot_price_listings import summary_listings
+    sources = {o.get('search_provider') or ('kimi' if o.get('price_source') == 'kimi_web_search_reported' else None)
+               for o in summary_listings(result)}
     sources.discard(None)
     return '+'.join(p for p in ('kimi', 'serpapi') if p in sources) or None

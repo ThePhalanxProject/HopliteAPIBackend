@@ -108,7 +108,7 @@ class SerpApiListingTests(unittest.TestCase):
         with patch('agent.requests.post') as agent:
             final = complete_listing_message(data, 'en')
         agent.assert_not_called()
-        self.assertEqual(final['listing_policy_version'], 3)
+        self.assertEqual(final['listing_policy_version'], 4)
         self.assertLess(final['message'].index('**Carrefour**'), final['message'].index('**Auchan**'))
 
     def test_missing_prices_and_counts_are_never_invented_and_exclusions_stay_excluded(self):
@@ -163,7 +163,7 @@ class SerpApiListingTests(unittest.TestCase):
         with patch('agent.requests.post') as agent:
             final = complete_listing_message(data, 'en')
         agent.assert_not_called()
-        self.assertEqual(final['listing_policy_version'], 3)
+        self.assertEqual(final['listing_policy_version'], 4)
         self.assertEqual(final['summary_result_count'], 4)
         self.assertEqual(final['message'].count('**Amazon.fr**'), 1)
         self.assertIn('**Auchan**', final['message'])
@@ -230,7 +230,7 @@ class CachedSerpApiListingTests(unittest.TestCase):
         agent.assert_not_called()
         with SessionLocal() as db:
             stored = db.get(PilotPriceSearch, key).result
-            self.assertEqual(stored['listing_policy_version'], 3)
+            self.assertEqual(stored['listing_policy_version'], 4)
             self.assertEqual(len(stored['serpapi_listings']), 4)
 
     def test_existing_click_endpoint_accepts_a_displayed_incomplete_listing_with_account_isolation(self):

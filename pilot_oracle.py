@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from agent import AgentError, PILOT_LANGUAGE_POLICY_VERSION, call_hoplite_agent
 from pilot_price_messages import final_price_payload
-from pilot_price_listings import collect_serpapi_listings, summary_listings, with_serpapi_listings, LISTING_POLICY_VERSION, NON_LIQUID
+from pilot_price_listings import collect_serpapi_listings, collect_search_listings, summary_listings, with_serpapi_listings, LISTING_POLICY_VERSION, NON_LIQUID, price_status
 from pilot_product_evidence import SEARCH_TIMEOUT, WASH_COUNT, wash_evidence, official_url, retailer_site_results, fetch_product_details, lookup_indexed_product, provider_results, provider_failure
 from pilot_amazon import AMAZON_MARKETPLACES, DIRECT_AMAZON_DOMAINS, country_location, detergent_query, amazon_domain, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
 
@@ -712,7 +712,11 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     if provider == "kimi":
         from pilot_kimi_search import kimi_product_rows
         rows, diagnostics = kimi_product_rows(brand, language, country, preferences=preferences, search_context=search_context)
-        return select_price_offers(rows, brand, language, country, preferences=preferences, diagnostics=diagnostics)
+        result = select_price_offers(rows, brand, language, country, preferences=preferences, diagnostics=diagnostics)
+        listings = collect_search_listings(rows, brand, country, provider='kimi')
+        diagnostics['indicative_listing_count'] = sum(o.get('listed_price') is not None for o in listings)
+        diagnostics['queries'][0].update(listing_count=len(listings), comparison_count=len(result['offers']))
+        return {**result, 'kimi_listings': listings}
     if provider != "serpapi":
         raise HTTPException(422, "Unsupported price search provider")
     key = getenv("SERPAPI_API_KEY")
@@ -828,6 +832,8 @@ def select_price_offers(rows, brand, language, country, *, preferences=None, dia
             reason = consumer_rejection_reason(row)
         elif conflicts_with_country(row, country) or amazon_country_conflict(row, country):
             reason = "country_conflict"
+        elif row.get('_variant_uncertain'):
+            reason = 'variant_uncertain'
         elif (not isinstance(amount, (int, float)) or isinstance(amount, bool)
               or not isfinite(amount) or amount <= 0 or not isinstance(price, str)):
             reason = "missing_or_invalid_pack_price"
@@ -858,6 +864,7 @@ def select_price_offers(rows, brand, language, country, *, preferences=None, dia
             "price_per_wash": Decimal(str(amount)) / washes,
             "wash_count_source": evidence_source, "evidence_url": link,
             "price_source": row.get("_price_source", "shopping_result"),
+            'price_status': price_status(row), 'variant_match': 'same_pack',
             "outlet_url": outlet_homepage(retailer, country, (row.get("link"), row.get("product_link"))),
             "_trace_index": len(diagnostics["candidates"]) - 1,
         })
@@ -888,6 +895,11 @@ def shopping_message_with_urls(offers, message, language):
                       else 'prix indisponible' if language == 'fr' else 'price unavailable')
         price_per_use = (f'{offer["currency"]}**{offer["price_per_wash"]:.4f}**'
                          if offer.get('price_per_wash') is not None else unavailable)
+        indicative = 'indicatif' if language == 'fr' else 'indicative'
+        if offer.get('listed_price') and price_status(offer) == 'indicative':
+            pack_price += ' ('+indicative+')'
+            if offer.get('price_per_wash') is not None:
+                price_per_use += ' ('+indicative+')'
         outlet_text = f"**{outlet}** " if outlet else ""
         link_text = offer["outlet_url"]
         bullets.append(
@@ -930,6 +942,7 @@ def summarize_price_offers(result, language, country):
                     "pack_price": offer["listed_price"],
                     "price_per_use": offer["price_per_wash"],
                     "currency": offer["currency"],
+                    'price_status': price_status(offer),
                     "outlet": offer["retailer"],
                     "url": offer["outlet_url"],
                 }

@@ -112,11 +112,14 @@ def kimi_product_rows(brand, language, country, *, preferences=None, search_cont
             count = int(count)
         source_text = offer.get('source_text')
         unified_source = isinstance(source_text, str) and 0 < len(source_text.strip()) <= 3000
+        uncertain = offer.get('variant_match') == 'uncertain' or bool(isinstance(source_text, str) and re.search(
+            r'\b(?:may|might|could|possibly|peut|pourrait)\b.{0,100}\bvariant(?:e)?s?\b|'
+            r'\bvariant(?:e)?s?\b.{0,50}\b(?:uncertain|incertain|different|différent)', source_text, re.I))
         if unified_source and count is None:
             found_counts, _ = wash_evidence({'title': title, 'snippet': source_text})
             if len(found_counts) == 1:
                 count = found_counts.pop()
-        if reason is None and (isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 9999):
+        if reason is None and not (count is None and unified_source) and (isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 9999):
             reason = "missing_wash_count"
         quotes = []
         if reason is None and unified_source:
@@ -136,7 +139,7 @@ def kimi_product_rows(brand, language, country, *, preferences=None, search_cont
             parsed_counts, _ = wash_evidence({"title": title if unified_source else None, "snippet": quotes[1]})
             if len(parsed_prices) != 1 or price["price"] not in parsed_prices:
                 reason = "price_evidence_mismatch"
-            elif parsed_counts != {count}:
+            elif count is not None and not uncertain and parsed_counts != {count}:
                 reason = "wash_evidence_mismatch"
         if reason is None and NON_LIQUID.search(title + ' ' + ' '.join(quotes)):
             reason = "not_liquid_detergent"
@@ -149,6 +152,7 @@ def kimi_product_rows(brand, language, country, *, preferences=None, search_cont
         rows.append({
             "title": title, "source": retailer, "link": link, "product_link": link,
             **price, "snippet": " ".join(quotes), "_search_source": "Kimi",
+            '_variant_uncertain': uncertain,
             "_price_source": "kimi_web_search_reported", "_out_of_stock": (
                 offer.get("availability") == "out_of_stock"
                 or bool(re.search(r"\b(?:out of stock|produit indisponible|currently unavailable)\b", " ".join(quotes), re.I))),

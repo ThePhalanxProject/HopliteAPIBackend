@@ -76,7 +76,7 @@ class KimiValidationTests(unittest.TestCase):
         self.assertEqual({o['wash_count'] for o in data['offers']}, {38, 63})
         self.assertEqual({e['evidence_format'] for e in data['diagnostics']['evidence_lookups']}, {'search_excerpt'})
         self.assertEqual(data['diagnostics']['queries'][0]['response_kind'], 'offers')
-        self.assertEqual(data['diagnostics']['queries'][0]['prompt_version'], 2)
+        self.assertEqual(data['diagnostics']['queries'][0]['prompt_version'], 3)
 
     def test_relaxed_excerpt_still_rejects_missing_or_inconsistent_price_and_washes(self):
         base = {'product_title': 'XTRA liquide', 'retailer': 'Carrefour', 'product_url': CARREFOUR,
@@ -457,7 +457,8 @@ class KimiApiTests(unittest.TestCase):
         with patch('pilot_price_progress.search_price_offers', side_effect=kimi), \
              patch('pilot_price_progress._temporary_price_search', return_value=price_result('serpapi')), \
              patch('pilot_price_progress.summarize_price_offers', side_effect=lambda r, *_: {
-                 **r, 'message': 'Kimi final', 'language_policy_version': 2, 'price_order_policy_version': 1}), \
+                 **r, 'message': 'Kimi final', 'language_policy_version': 2, 'price_order_policy_version': 1,
+                 'listing_policy_version': 4}), \
              patch('pilot_price_progress.save_progress', side_effect=save):
             thread = Thread(target=post)
             thread.start()

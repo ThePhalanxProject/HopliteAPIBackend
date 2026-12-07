@@ -119,7 +119,7 @@ that lack a validated current SerpApi offer. Amazon and already covered chains
 are explicitly excluded; non-target offers are rejected by the backend too.
 Missing or rejected SerpApi candidates do not count as coverage.
 
-Search prompt version 2 explicitly separates discovery from Oracle stock messages
+Search prompt version 3 explicitly separates discovery from Oracle stock messages
 and summarization. It accepts any same-brand liquid-detergent range, fragrance
 or size; there is no exact product-name, SKU, barcode or 1.5 L requirement.
 Live search snippets and official retailer listing URLs are sufficient: Kimi
@@ -142,7 +142,7 @@ the eligible/displayed counts and any omissions without an official outlet URL.
 The Oracle summary also includes matching product listings from every returned
 SerpApi outlet, including those without a usable pack price or wash count. These are stored separately as
 `serpapi_listings`; the existing `offers` comparison array keeps its numeric fields
-and outlet caps. Summary policy version 3 applies the same diversity limits in
+and outlet caps. Summary policy version 4 applies the same diversity limits in
 the message: one Amazon listing and at most two per other outlet, including
 incomplete listings. All matching search hits remain stored, but cannot flood
 the message with repeated Amazon offers. Known comparisons appear first in
@@ -166,9 +166,35 @@ the numeric comparison shortlist while the Oracle summary is pending.
 Completed older searches can recover these listings from their stored SerpApi
 candidate trace on the existing status GET, without another search/model call;
 the corrected message and listing policy version are persisted per account.
-Version 1 Amazon-heavy and version 2 price-order messages are also reformatted
+Earlier Amazon-heavy and price-order messages are also reformatted
 locally without paid calls.
 Primio continues using the same message field and polling URL.
+
+Listing policy version 4 accepts prices observed in live search snippets as
+indicative, including when a retailer blocks product-page loading. Search/agent
+prices receive `price_status: indicative` and the message suffix `(indicative)`
+in English or `(indicatif)` in French. Prices independently parsed from the
+retailer's product page use `price_status: retailer_page`; an agent's own claim
+of verification cannot grant that status. Both pack and calculated per-use prices
+carry the indicative label when appropriate.
+
+Kimi can return a pack-price listing with no wash count. These are retained in
+`kimi_listings` and the Oracle summary even when they cannot enter the numeric
+`offers` comparison array. An uncertain product-variant match also keeps the
+indicative pack price but prevents per-use calculations, even if a wash count
+appears in the snippet. Never infer washes from litres. A missing wash count or
+an uncertainty caveat does not discard an otherwise usable indicative pack price.
+Prices still require an observed amount in a live source excerpt; missing,
+contradictory, unit-only and prohibited business/conditional prices are not
+invented or converted into ordinary pack prices.
+
+Kimi additions can fill missing SerpApi prices for the same product URL. Existing
+complete comparisons and direct product-page evidence take precedence over a
+weaker duplicate. All stages retain the one-Amazon/two-per-other-outlet caps,
+priced-first ordering and official links. Metadata and indicative status are
+saved in the existing user-owned JSON result; Primio request changes and a
+database migration are unnecessary. This acceptance change does not establish
+that the separate Native API gateway timeout has been resolved.
 
 The latest completed search for the same account, brand and country supplies
 official product links as navigation hints for the remaining targets. Historical
