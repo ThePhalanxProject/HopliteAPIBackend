@@ -4,6 +4,14 @@ from pilot_amazon import country_location
 
 def price_failure_message(language, code=None):
     messages = {
+        "kimi_token_limit_exceeded": (
+            "The price search service is temporarily unavailable.",
+            "Le service de recherche des prix est temporairement indisponible.",
+        ),
+        "kimi_payment_required": (
+            "The price search service is temporarily unavailable.",
+            "Le service de recherche des prix est temporairement indisponible.",
+        ),
         "kimi_timeout": (
             "Kimi’s price search timed out. Please try again.",
             "La recherche des prix par Kimi a pris trop de temps. Veuillez réessayer.",

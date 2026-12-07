@@ -150,10 +150,15 @@ def text_prices(value, *, excluded=None):
                 units.add(key)
                 continue
             range_after = re.match(r'^\s*(?:-|–|—|à|to)\s*(?:' + CURRENCY_TOKEN + r'\s*)?' + NUMBER_TOKEN + r'\s*(%)?', suffix, re.I)
+            # "9.99 EUR - 63 washes" separates a price from a pack quantity,
+            # not the lower and upper prices of a range.
+            quantity_after = bool(range_after and re.match(
+                r'\s*(?:lavages?|lessives?|doses?|washes?|loads?|ml|cl|l|litres?|liters?|kg|g)\b',
+                suffix[range_after.end():], re.I))
             range_before = re.search(r'(?:\d\s*' + CURRENCY_TOKEN + r'?\s*[-–—]|\bto)\s*$', prefix, re.I)
             if (EXCLUDED_PREFIX.search(prefix) or EXCLUDED_SUFFIX.search(suffix)
                     or MEMBERSHIP.search(prefix + ' ' + match.group(0) + ' ' + suffix)
-                    or (range_after and not range_after.group(1)) or range_before):
+                    or (range_after and not range_after.group(1) and not quantity_after) or range_before):
                 if excluded is not None:
                     excluded.add(key)
                 continue
@@ -457,3 +462,4 @@ def fetch_product_details(url, domains):
         return {'_detail_status': 'timeout'}
     except (requests.RequestException, ValueError, TypeError):
         return {'_detail_status': 'product_details_unavailable'}
+

@@ -16,7 +16,7 @@ from pilot_kimi_scope import latest_search_seed, focused_search_context, merge_p
 from pilot_price_errors import price_failure_message, price_failure_result
 from pilot_price_budget import PRICE_SEARCH_SECONDS, AgentCallAudit, price_agent_budget
 from pilot_price_messages import final_price_payload
-from pilot_oracle import PriceSearch, search_price_offers, summarize_price_offers, price_display_order, shopping_message_with_urls, PRICE_ORDER_POLICY_VERSION, PILOT_LANGUAGE_POLICY_VERSION
+from pilot_oracle import PriceSearch, search_price_offers, summarize_price_offers, price_display_order, shopping_message_with_urls, outlet_homepage, PRICE_ORDER_POLICY_VERSION, PILOT_LANGUAGE_POLICY_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -112,10 +112,17 @@ def _temporary_price_search(query, language, scores):
     result = search_price_offers(query.brand, language, query.city, query.country,
                                  refresh=query.refresh, postal_code=query.postal_code, preferences=scores)
     # Do not delay temporary offers with additional homepage or Kimi lookups.
-    offers = [o for o in sorted(result["offers"], key=price_display_order) if o.get("outlet_url")]
+    resolved = [{**o, 'outlet_url': o.get('outlet_url') or outlet_homepage(
+        o['retailer'], query.country, (o.get('url'),))} for o in result['offers']]
+    offers = [o for o in sorted(resolved, key=price_display_order) if o.get("outlet_url")]
+    trace = {**result.get('diagnostics', {}), 'serpapi_display': {
+        'eligible_offer_count': len(result['offers']), 'displayed_offer_count': len(offers),
+        'omitted': [{'retailer': o.get('retailer'), 'url': o.get('url'),
+                     'reason': 'official_outlet_url_unresolved'} for o in resolved if not o.get('outlet_url')],
+    }}
     message, _ = shopping_message_with_urls(offers, None, language)
     notice = kimi_waiting_message(language)
-    return {**result, "offers": offers, "language": language,
+    return {**result, "offers": offers, "diagnostics": trace, "language": language,
             "message": notice + "\n\n" + message if offers else notice,
             "message_source": "fallback", "language_policy_version": PILOT_LANGUAGE_POLICY_VERSION,
             "price_order_policy_version": PRICE_ORDER_POLICY_VERSION}

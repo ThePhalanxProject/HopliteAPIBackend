@@ -31,7 +31,8 @@ def failure(code):
 class KimiProvisionalTests(unittest.TestCase):
     def test_temporary_formatter_has_no_additional_agent_or_homepage_requests(self):
         raw = result('serpapi')
-        raw['offers'].append({**raw['offers'][0], 'title': 'Unresolved outlet', 'outlet_url': None})
+        raw['offers'].append({**raw['offers'][0], 'title': 'Unresolved outlet', 'retailer': 'Unknown Outlet',
+                              'url': 'https://www.google.com/shopping/product/123', 'outlet_url': None})
         with patch('pilot_price_progress.search_price_offers', return_value=raw), \
              patch('pilot_price_progress.summarize_price_offers', side_effect=AssertionError('No Kimi summary')), \
              patch('pilot_oracle.find_official_outlet', side_effect=AssertionError('No extra homepage lookup')):
@@ -39,6 +40,8 @@ class KimiProvisionalTests(unittest.TestCase):
         self.assertEqual(len(data['offers']), 1)
         self.assertIn('Je prépare d’autres résultats', data['message'])
         self.assertIn('https://www.carrefour.fr/', data['message'])
+        self.assertEqual(data['diagnostics']['serpapi_display']['eligible_offer_count'], 2)
+        self.assertEqual(data['diagnostics']['serpapi_display']['omitted'][0]['reason'], 'official_outlet_url_unresolved')
 
     def run_search(self, kimi, temporary, on_save=None, *, budget_seconds=150, summary=None):
         records = []
@@ -76,6 +79,21 @@ class KimiProvisionalTests(unittest.TestCase):
         self.assertEqual(records[-1][0], 'complete')
         self.assertFalse(records[-1][1]['temporary_results'])
         self.assertNotIn('Je prépare', records[-1][1]['message'])
+
+    def test_token_limit_failure_keeps_every_current_serpapi_offer_without_retry(self):
+        temporary = result('serpapi')
+        temporary['offers'] += [{**temporary['offers'][0], 'retailer': 'Outlet '+str(i),
+                                 'url': 'https://outlet'+str(i)+'.example/p/xtra',
+                                 'outlet_url': 'https://outlet'+str(i)+'.example/'} for i in range(8)]
+        calls = []
+        def kimi(*a, **k):
+            calls.append(1)
+            raise failure('kimi_token_limit_exceeded')
+        records = self.run_search(kimi, lambda *_: temporary)
+        self.assertEqual(calls, [1])
+        self.assertEqual(len(records[-1][1]['offers']), 9)
+        self.assertEqual(records[-1][0], 'complete')
+        self.assertEqual(records[-1][1]['diagnostics']['queries'][0]['error'], 'kimi_token_limit_exceeded')
 
     def test_wrapped_provider_failures_are_reported_without_full_search_retries(self):
         for status in (400, 502, 503):

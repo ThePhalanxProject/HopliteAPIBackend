@@ -60,7 +60,7 @@ class MajorRetailerCoverageTests(unittest.TestCase):
             with self.assertRaises(HTTPException):
                 pilot_oracle.combined_shopping_results('Dash', 'fr', 'Amiens', 'fr', 'key')
 
-    def test_every_major_chain_and_amazon_remain_selected_with_five_extra_offers(self):
+    def test_every_major_chain_and_amazon_remain_selected_without_a_global_extra_cutoff(self):
         chains = pilot_oracle.RETAIL_CHAINS['fr']
         rows = [offer(chain, (i + 1) * 10 + j, f'{i}-{j}')
                 for i, chain in enumerate(chains) for j in range(3)]
@@ -70,7 +70,7 @@ class MajorRetailerCoverageTests(unittest.TestCase):
              patch('pilot_oracle.shopping_results', return_value=rows), \
              patch('pilot_oracle.amazon_results', return_value=amazon):
             result = pilot_oracle.search_price_offers('Dash', 'fr', 'Amiens', 'fr')['offers']
-        self.assertEqual(len(result), len(chains) + 1 + 5)
+        self.assertEqual(len(result), 2 * len(chains) + 2)
         self.assertTrue(set(chains) | {'Amazon.fr'} <= {o['retailer'] for o in result})
         self.assertEqual([o['price_per_wash'] for o in result], sorted(o['price_per_wash'] for o in result))
         counts = Counter(o['retailer'] for o in result)
@@ -126,3 +126,4 @@ class MajorRetailerCoverageTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+

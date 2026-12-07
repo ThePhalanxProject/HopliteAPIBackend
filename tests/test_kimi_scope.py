@@ -107,6 +107,17 @@ class KimiScopeTests(unittest.TestCase):
         self.assertEqual(result_provider(data), 'kimi+serpapi')
         self.assertIn('duplicate', [c['reason'] for c in data['diagnostics']['combined_selection']['candidates']])
 
+    def test_kimi_cannot_remove_current_serpapi_outlets_or_change_their_currency(self):
+        provisional = result('serpapi')
+        provisional['offers'] += [normalized('Local Shop '+str(i), 'https://local'+str(i)+'.example/p/xtra', 0.1+i/100,
+                                             outlet_url='https://local'+str(i)+'.example/') for i in range(8)]
+        discovered = result('kimi')
+        discovered['offers'] += [normalized('Auchan', 'https://www.auchan.fr/p/usd-'+str(i), 0.2, currency='US$') for i in range(12)]
+        data = merge_price_results(provisional, discovered, 'fr')
+        retained = {o['url'] for o in data['offers']}
+        self.assertTrue({o['url'] for o in provisional['offers']} <= retained)
+        self.assertEqual({o['currency'] for o in data['offers']}, {'€'})
+
 
 class KimiSeedAccountTests(unittest.TestCase):
     def setUp(self):

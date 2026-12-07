@@ -83,7 +83,11 @@ def merge_price_results(provisional, discovered, country, preferences=None):
             seen.add(identity)
             offer.update(search_provider=provider, _trace_index=len(selection['candidates'])-1)
             offers.append(offer)
-    offers = choose_price_offers(offers, country, preferences, selection)
+    # Keep the existing comparison currency when supplementing SerpApi, so a
+    # Kimi response in another currency cannot displace the current results.
+    currencies = [o['currency'] for o in (provisional or {}).get('offers', [])]
+    comparison = max(currencies, key=currencies.count) if currencies else None
+    offers = choose_price_offers(offers, country, preferences, selection, comparison_currency=comparison)
     return {**discovered, 'offers': offers,
             'diagnostics': {**discovered.get('diagnostics', {}), 'combined_selection': selection}}
 

@@ -119,6 +119,26 @@ that lack a validated current SerpApi offer. Amazon and already covered chains
 are explicitly excluded; non-target offers are rejected by the backend too.
 Missing or rejected SerpApi candidates do not count as coverage.
 
+Search prompt version 2 explicitly separates discovery from Oracle stock messages
+and summarization. It accepts any same-brand liquid-detergent range, fragrance
+or size; there is no exact product-name, SKU, barcode or 1.5 L requirement.
+Live search snippets and official retailer listing URLs are sufficient: Kimi
+does not have to open each product page or supply two separate evidence objects.
+The compact offer format is `retailer`, `product_title`, `product_url`,
+`pack_price`, `currency`, `wash_count` (nullable) and `source_text` (one short live
+excerpt). Missing wash counts can be read from the returned title/excerpt; they
+are never estimated from volume. Country and availability fields are optional,
+but explicit contradictory country or unavailable-product claims still reject
+the offer. Legacy two-quote evidence is still supported. Prices and washes must
+remain consistent with the offered pack, and a missing wash count prevents a
+price-per-use recommendation rather than prompting a fabricated count.
+
+There is no global five-extra-offer cutoff: all eligible outlets are retained
+within the one-Amazon/two-per-other-outlet caps. Combined results keep the current
+SerpApi comparison currency, so Kimi additions cannot displace existing offers
+by changing the comparison currency. `provisional_search.serpapi_display` records
+the eligible/displayed counts and any omissions without an official outlet URL.
+
 The latest completed search for the same account, brand and country supplies
 official product links as navigation hints for the remaining targets. Historical
 prices, messages and account credentials are not sent as search evidence, and
@@ -182,7 +202,16 @@ localized message instead of null.
 Kimi failures now distinguish `kimi_timeout`, `kimi_not_configured`,
 `kimi_authentication`, `kimi_rate_limited`, `kimi_upstream_http_error`,
 `kimi_network_error`, `kimi_invalid_http_json`, `kimi_non_json_response` and
-`kimi_response_incomplete`. The query trace records a safe upstream HTTP status,
+`kimi_response_incomplete`. Hostman's `token_limit_exceeded` is classified as
+`kimi_token_limit_exceeded`; HTTP 402 / insufficient balance is otherwise
+`kimi_payment_required`. These account restrictions do not retry the search;
+current SerpApi offers are retained. The search prompt cannot raise an agent's
+token allowance: configure that in Hostman Management → Set limits.
+The query trace records `prompt_version` and `response_kind` (`offers`,
+`message_only`, `text_only`, or `unrecognized_json`) to distinguish an actual
+structured offer response from a stock/summary reply. `search_agent_kind`
+identifies dedicated versus shared-Oracle agent configuration without exposing
+its ID or credentials. The query trace also records a safe upstream HTTP status,
 finish reason when relevant, and elapsed seconds. Hostman can wrap several agent
 and provider errors in HTTP 400; the trace therefore also retains its documented
 `error_code` as `upstream_code`, `details.provider_status` as `provider_status`,
@@ -219,8 +248,10 @@ stopped or that usage was refunded. Native-agent request counts also do not
 describe all model/tool calls internal to Hostman's agent. Actual charges must be
 checked in Hostman's usage report; backend logs alone cannot quantify token loss.
 
-The backend checks exact-product source URLs, monetary excerpts, wash-count
-excerpts, brand, liquid product type, consumer exclusions and country. It then
+The backend checks official retailer domains, monetary/wash-count consistency
+in source excerpts, brand, explicit non-liquid product types, consumer exclusions
+and country. It accepts different same-brand variants and official listing URLs.
+It then
 uses the same price-per-wash calculation, major-outlet inclusion policy, Amazon
 limit of one, other-outlet limit of two and global cheapest-first order. Existing
 Kimi summary formatting and official outlet links are reused.
@@ -788,7 +819,7 @@ Primio fields are required; refresh prices to replace older saved searches.
 
 Selection reserves the best eligible offer from each available local major
 retailer and Amazon, using the existing price-per-use/preference selection.
-It then includes up to five additional ranked offers. After selection, ALL
+It then includes all additional eligible offers within the outlet caps. After selection, ALL
 included offers are displayed together in ascending actual price per wash,
 regardless of retailer. Preferences never make the displayed prices appear out
 of order; they only affect inclusion. Kimi preserves this supplied order. The list may exceed

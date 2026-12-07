@@ -728,10 +728,10 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     return select_price_offers(rows, brand, language, country, preferences=preferences, diagnostics=diagnostics)
 
 
-def choose_price_offers(offers, country, preferences, diagnostics):
+def choose_price_offers(offers, country, preferences, diagnostics, *, comparison_currency=None):
     """Apply currency, coverage, diversity and ordering to validated offers."""
     # Price ranking is meaningful only within a common currency.
-    currency = max((o["currency"] for o in offers), key=lambda c: sum(o["currency"] == c for o in offers), default=None)
+    currency = comparison_currency or max((o["currency"] for o in offers), key=lambda c: sum(o["currency"] == c for o in offers), default=None)
     def rank(offer):
         return (
             not major_retailer(offer["retailer"], country),
@@ -754,8 +754,8 @@ def choose_price_offers(offers, country, preferences, diagnostics):
             continue
         offers.append(offer)
         outlet_counts[outlet] = 1
-    # Then add up to five remaining ranked offers, preserving the outlet caps.
-    extra_count = 0
+    # Keep every remaining eligible offer within the per-outlet caps.
+    # A global five-extra cutoff can hide otherwise valid SerpApi outlets.
     for offer in ranked:
         if offer in offers:
             continue
@@ -765,9 +765,6 @@ def choose_price_offers(offers, country, preferences, diagnostics):
             continue
         offers.append(offer)
         outlet_counts[outlet] = outlet_counts.get(outlet, 0) + 1
-        extra_count += 1
-        if extra_count == 5:
-            break
     # Coverage/preferences determine inclusion; displayed prices always ascend globally.
     offers.sort(key=price_display_order)
     diagnostics["comparison_currency"] = currency
@@ -779,9 +776,7 @@ def choose_price_offers(offers, country, preferences, diagnostics):
         elif offer["currency"] != currency:
             entry.update(decision="rejected", reason="comparison_currency")
         else:
-            outlet = offer_outlet_key(offer, country)
-            limit = 1 if outlet == "amazon" else 2
-            entry.update(decision="rejected", reason="outlet_limit" if outlet_counts.get(outlet, 0) >= limit else "result_limit")
+            entry.update(decision="rejected", reason="outlet_limit")
     for offer in offers:
         offer.pop("_trace_index", None)
         offer["price_per_wash"] = float(round(offer["price_per_wash"], 4))

@@ -4,13 +4,14 @@ Source excerpts are agent-reported, not independently fetched/verified. The test
 trace preserves that distinction; an agent assertion is not a trusted tool log.
 """
 import re
+from os import getenv
 from datetime import datetime, timezone
 from time import monotonic
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 
-from agent import AgentError, call_kimi_search_agent
+from agent import AgentError, KIMI_SEARCH_PROMPT_VERSION, call_kimi_search_agent
 from pilot_product_evidence import exact_price, official_url, same_product, text_prices, wash_evidence
 from pilot_kimi_scope import focused_search_context
 
@@ -34,10 +35,11 @@ def kimi_product_rows(brand, language, country, *, preferences=None, search_cont
         "preference_scores": preferences or {},
     }
     query = {"source": "Kimi", "engine": "hostman_agent_web_search", "query": queries,
-             "status": "searching"}
+             "status": "searching", "prompt_version": KIMI_SEARCH_PROMPT_VERSION}
     diagnostics = {"version": 2, "provider": "kimi", "experimental": True, "country": country,
                    "requested_at": now, "queries": [query], "candidates": [],
                    "search_scope": context,
+                   "search_agent_kind": "dedicated" if getenv('HOSTMAN_KIMI_SEARCH_ACCESS_ID') else "shared_oracle",
                    "evidence_origin": "agent_reported_not_independently_verified"}
 
     if not targets:
@@ -59,12 +61,15 @@ def kimi_product_rows(brand, language, country, *, preferences=None, search_cont
         code = getattr(exc, "code", "kimi_agent_unavailable")
         query["upstream_status"] = getattr(exc, "upstream_status", None)
         query["finish_reason"] = getattr(exc, "finish_reason", None)
-        for field in ("upstream_code", "provider_status", "upstream_detail", "upstream_request_id"):
+        for field in ("upstream_code", "provider_status", "upstream_detail", "upstream_request_id", "response_kind"):
             value = getattr(exc, field, None)
             if value is not None:
                 query[field] = value
         fail(502, code, "Kimi web search is unavailable; check the search agent configuration")
     query["elapsed_seconds"] = round(monotonic() - start, 3)
+    query['response_kind'] = ('offers' if isinstance(result, dict) and isinstance(result.get('offers'), list)
+                              else 'message_only' if isinstance(result, dict) and 'message' in result
+                              else 'unrecognized_json')
     if not isinstance(result, dict) or result.get("web_search_performed") is not True:
         fail(503, "live_search_not_reported", "Kimi did not report a live web search; enable Web Search for the agent")
     diagnostics["live_search_reported"] = True
@@ -98,16 +103,26 @@ def kimi_product_rows(brand, language, country, *, preferences=None, search_cont
         domains = (retailer_domains(retailer, country) or (urlsplit(homepage).hostname,)) if homepage else ()
         if reason is None and (not domains or not official_url(link, domains)):
             reason = "outside_official_domain"
-        elif reason is None and (not urlsplit(link).path.strip("/") or "/search" in urlsplit(link).path.lower()):
-            reason = "not_product_url"
-        if reason is None and (not isinstance(offer.get("country"), str) or offer["country"].lower() != country):
+        if reason is None and 'country' in offer and (not isinstance(offer['country'], str) or offer['country'].lower() != country):
             reason = "country_conflict"
-        if reason is None and (not price or isinstance(amount, str)):
+        if reason is None and not price:
             reason = "missing_or_invalid_pack_price"
+        if isinstance(count, str) and count.isdigit():
+            count = int(count)
+        source_text = offer.get('source_text')
+        unified_source = isinstance(source_text, str) and 0 < len(source_text.strip()) <= 3000
+        if unified_source and count is None:
+            found_counts, _ = wash_evidence({'title': title, 'snippet': source_text})
+            if len(found_counts) == 1:
+                count = found_counts.pop()
         if reason is None and (isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 9999):
             reason = "missing_wash_count"
         quotes = []
-        if reason is None:
+        if reason is None and unified_source:
+            # One live search excerpt can carry both facts. No page fetch,
+            # duplicate evidence objects or exact product-title match is needed.
+            quotes = [source_text.strip(), source_text.strip()]
+        elif reason is None:
             for evidence in (evidence_price, evidence_wash):
                 if (not isinstance(evidence, dict) or not isinstance(evidence.get("quote"), str)
                         or not 1 <= len(evidence["quote"]) <= 1500
@@ -117,13 +132,12 @@ def kimi_product_rows(brand, language, country, *, preferences=None, search_cont
                 quotes.append(evidence["quote"])
         if reason is None:
             parsed_prices, _ = text_prices(quotes[0])
-            parsed_counts, _ = wash_evidence({"snippet": quotes[1]})
+            parsed_counts, _ = wash_evidence({"title": title if unified_source else None, "snippet": quotes[1]})
             if len(parsed_prices) != 1 or price["price"] not in parsed_prices:
                 reason = "price_evidence_mismatch"
             elif parsed_counts != {count}:
                 reason = "wash_evidence_mismatch"
-        if reason is None and (re.search(r"\b(?:capsules?|pods|poudre|powder|tablets?)\b", title, re.I)
-                               or not re.search(r"\b(?:liquids?|liquides?|gels?)\b", title, re.I)):
+        if reason is None and re.search(r"\b(?:capsules?|pods|poudre|powder|tablets?)\b", title + ' ' + ' '.join(quotes), re.I):
             reason = "not_liquid_detergent"
         if reason is not None:
             diagnostics["candidates"].append({
@@ -140,7 +154,9 @@ def kimi_product_rows(brand, language, country, *, preferences=None, search_cont
         })
         diagnostics.setdefault("evidence_lookups", []).append({
             "retailer": retailer, "url": link, "status": "agent_reported", "received_at": now,
-            "price_quote": quotes[0], "wash_quote": quotes[1], "evidence_urls": [evidence_price["url"], evidence_wash["url"]],
+            "price_quote": quotes[0], "wash_quote": quotes[1],
+            "evidence_format": "search_excerpt" if unified_source else "legacy_two_quotes",
+            "evidence_urls": [link] if unified_source else [evidence_price["url"], evidence_wash["url"]],
         })
     query.update(status="complete", candidate_count=len(rows))
     return rows, diagnostics

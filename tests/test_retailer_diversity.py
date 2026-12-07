@@ -48,6 +48,13 @@ class RetailerDiversityTests(unittest.TestCase):
                          {'Carrefour': 2, 'Auchan': 1, 'Lidl': 1})
         self.assertEqual([o['listed_price'] for o in result if o['retailer'] == 'Carrefour'], ['EUR 1', 'EUR 2'])
 
+    def test_all_eligible_serpapi_outlets_are_kept_beyond_five_extra_offers(self):
+        rows = [offer('Local Shop '+str(i), i+1, i) for i in range(10)]
+        result = self.search(rows)
+        self.assertEqual(len(result), 10)
+        self.assertEqual({o['retailer'] for o in result}, {r['source'] for r in rows})
+        self.assertEqual([o['price_per_wash'] for o in result], sorted(o['price_per_wash'] for o in result))
+
     def test_only_one_amazon_when_it_is_the_only_eligible_outlet(self):
         rows = [offer(name, i + 1, i, domain='amazon.fr') for i, name in
                 enumerate(('Amazon', 'Amazon.fr', 'Amazon Marketplace', 'Amazon.fr - Seller'))]
@@ -83,3 +90,4 @@ class RetailerDiversityTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+

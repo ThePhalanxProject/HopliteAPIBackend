@@ -63,6 +63,42 @@ class KimiValidationTests(unittest.TestCase):
         self.assertIn('Xtra liquid detergent', payload['queries'])
         self.assertIn('Auchan', [t['retailer'] for t in payload['retailer_targets']])
 
+    def test_one_live_excerpt_accepts_different_same_brand_variants_without_exact_product_name(self):
+        items = []
+        for title, count, price, suffix in (('XTRA Marseille 38 lavages', 38, '8,50', 'marseille'),
+                                            ('XTRA Total 63 lavages', 63, '9.99', 'total')):
+            items.append({'product_title': title, 'retailer': 'Carrefour',
+                          'product_url': 'https://www.carrefour.fr/s?q='+suffix,
+                          'pack_price': price, 'currency': 'EUR', 'wash_count': None,
+                          'source_text': f'{title} - Prix {price} EUR'})
+        data, _ = self.search(items)
+        self.assertEqual(len(data['offers']), 2)
+        self.assertEqual({o['wash_count'] for o in data['offers']}, {38, 63})
+        self.assertEqual({e['evidence_format'] for e in data['diagnostics']['evidence_lookups']}, {'search_excerpt'})
+        self.assertEqual(data['diagnostics']['queries'][0]['response_kind'], 'offers')
+        self.assertEqual(data['diagnostics']['queries'][0]['prompt_version'], 2)
+
+    def test_relaxed_excerpt_still_rejects_missing_or_inconsistent_price_and_washes(self):
+        base = {'product_title': 'XTRA liquide', 'retailer': 'Carrefour', 'product_url': CARREFOUR,
+                'pack_price': 9.99, 'currency': 'EUR', 'wash_count': 63}
+        for changes, reason in (({'source_text': '9.99 EUR - 38 lavages'}, 'wash_evidence_mismatch'),
+                                ({'source_text': '12.99 EUR - 63 lavages'}, 'price_evidence_mismatch'),
+                                ({'source_text': '9.99 EUR - 1.5 L', 'wash_count': None}, 'missing_wash_count'),
+                                ({'source_text': '9.99 EUR / L - 63 lavages'}, 'price_evidence_mismatch')):
+            data, _ = self.search([{**base, **changes}])
+            self.assertEqual(data['offers'], [])
+            self.assertEqual(data['diagnostics']['candidates'][0]['reason'], reason)
+
+    def test_message_only_reply_is_distinguished_from_a_search_with_no_eligible_offers(self):
+        with self.assertRaises(HTTPException) as raised:
+            self.search(response={'message': 'Your stock looks fine.'})
+        trace = raised.exception.diagnostics['queries'][0]
+        self.assertEqual(trace['response_kind'], 'message_only')
+        self.assertEqual(trace['error'], 'live_search_not_reported')
+        data, _ = self.search(response=discovery([]))
+        self.assertEqual(data['diagnostics']['queries'][0]['response_kind'], 'offers')
+        self.assertEqual(data['diagnostics']['queries'][0]['raw_count'], 0)
+
     def test_known_retailer_cannot_use_another_domain_or_another_pack(self):
         for change in ({'product_url': 'https://carrefour.evil.example/p/xtra'},
                        {'price_evidence': {'url': CARREFOUR.replace('3488', '4485'), 'quote': '9.99 EUR'}}):
@@ -183,7 +219,27 @@ class KimiAgentClientTests(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs['headers']['Authorization'], 'Bearer search-secret')
         self.assertNotIn('parent_message_id', post.call_args.kwargs['json'])
         self.assertIn('WEB SEARCH', post.call_args.kwargs['json']['message'])
+        self.assertIn('not an Oracle stock message or a summary', post.call_args.kwargs['json']['message'])
+        self.assertIn('You do not need an exact product-name', post.call_args.kwargs['json']['message'])
+        self.assertIn('two separate evidence objects are not required', post.call_args.kwargs['json']['message'])
         self.assertEqual(post.call_args.kwargs['timeout'], (5, 120))
+
+    def test_token_limit_and_payment_blocks_are_distinct_from_upstream_timeouts(self):
+        for status, body, expected in (
+            (402, {'error_code': 'token_limit_exceeded', 'message': 'Token limit exceeded'}, 'kimi_token_limit_exceeded'),
+            (400, {'error_code': 'token_limit_exceeded'}, 'kimi_token_limit_exceeded'),
+            (402, {'message': 'Payment required'}, 'kimi_payment_required'),
+            (400, {'error_code': 'provider_error', 'details': {'provider_status': 402}}, 'kimi_payment_required'),
+        ):
+            response = Mock(status_code=status)
+            response.raise_for_status.side_effect = requests.HTTPError('secret', response=response)
+            response.json.return_value = body
+            with patch.dict(os.environ, {'HOSTMAN_AGENT_ACCESS_ID': 'normal', 'HOSTMAN_AGENT_BEARER_TOKEN': 'secret'}), \
+                 patch('agent.requests.post', return_value=response) as post:
+                with self.assertRaises(KimiSearchError) as raised:
+                    call_kimi_search_agent({})
+            self.assertEqual(raised.exception.code, expected)
+            post.assert_called_once()
 
     def test_failure_messages_do_not_expose_credentials_or_provider_error_urls(self):
         with patch.dict(os.environ, {'HOSTMAN_AGENT_ACCESS_ID': 'normal', 'HOSTMAN_AGENT_BEARER_TOKEN': 'secret'}), \
@@ -219,6 +275,8 @@ class KimiAgentClientTests(unittest.TestCase):
                 with self.assertRaises(KimiSearchError) as error:
                     call_kimi_search_agent({})
             self.assertEqual(error.exception.code, code)
+            if code == 'kimi_non_json_response':
+                self.assertEqual(error.exception.response_kind, 'text_only')
 
 
 class KimiRoutingTests(unittest.TestCase):
