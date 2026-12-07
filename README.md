@@ -124,7 +124,15 @@ For `progressive=true`, temporary offers and a localized provisional message are
 saved to the same search ID with `status: searching`, `temporary_results: true`
 and `search_phase: waiting_for_kimi`. The existing 5/15-second stages remain in
 use, and the snapshot stays nonfinal until Kimi finishes. Kimi-primary snapshots
-have a 600-second stale-job guard rather than the ordinary 120 seconds.
+have a 1200-second stale-job guard rather than the ordinary 120 seconds. Temporary
+timeouts, network/rate-limit/upstream failures and unusable model replies are
+retried automatically, up to three Kimi attempts, with short 2/5-second delays.
+Each attempt retains the 300-second read allowance. While an attempt or retry is
+active, the message is “I’m preparing more results—hang in there.” in English or
+“Je prépare d’autres résultats, encore un peu de patience.” in French. Existing
+temporary offers stay visible and the search remains nonfinal. The diagnostic
+`kimi_attempt` and `kimi_attempts` record the current attempt and earlier errors.
+Configuration/authentication failures do not pretend another attempt is running.
 Successful Kimi results replace the temporary list and message in one final
 write; they are not merged. A late SerpApi response cannot overwrite Kimi.
 

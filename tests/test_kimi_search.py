@@ -209,6 +209,7 @@ class KimiApiTests(unittest.TestCase):
 
     def stubs(self, response=None):
         stack = ExitStack()
+        stack.enter_context(patch('pilot_price_progress.KIMI_RETRY_DELAYS', (0, 0, 0)))
         stack.enter_context(patch.dict(os.environ, {'PILOT_KIMI_TEST_PARTICIPANTS': ''}))
         self.agent = stack.enter_context(patch('pilot_kimi_search.call_kimi_search_agent', return_value=response if response is not None else discovery()))
         stack.enter_context(patch('pilot_price_progress._temporary_price_search', side_effect=HTTPException(503, 'test provisional unavailable')))

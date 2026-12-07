@@ -36,7 +36,7 @@ class KimiProvisionalTests(unittest.TestCase):
              patch('pilot_oracle.find_official_outlet', side_effect=AssertionError('No extra homepage lookup')):
             data = _temporary_price_search(PriceSearch(brand='Xtra', country='fr'), 'fr', {})
         self.assertEqual(len(data['offers']), 1)
-        self.assertIn('Résultats provisoires', data['message'])
+        self.assertIn('Je prépare d’autres résultats', data['message'])
         self.assertIn('https://www.carrefour.fr/', data['message'])
 
     def run_search(self, kimi, temporary, on_save=None):
@@ -46,12 +46,53 @@ class KimiProvisionalTests(unittest.TestCase):
             if on_save:
                 on_save(status, payload)
         with patch('pilot_price_progress.search_price_offers', side_effect=kimi), \
+             patch('pilot_price_progress.KIMI_RETRY_DELAYS', (0, 0, 0)), \
              patch('pilot_price_progress._temporary_price_search', side_effect=temporary), \
              patch('pilot_price_progress.summarize_price_offers', side_effect=lambda r, *_: {**r, 'message': 'Kimi final'}), \
              patch('pilot_price_progress.save_progress', side_effect=save):
             _run_kimi_with_provisional('search', PriceSearch(brand='Xtra', country='fr'), 'fr', {},
                                        {'selected_provider': 'kimi', 'reason': 'default_test_account'})
         return records
+
+    def test_retry_stays_open_if_serpapi_arrives_after_the_first_kimi_error(self):
+        retry_started, provisional_saved = Event(), Event()
+        calls = []
+        def kimi(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise failure('kimi_timeout')
+            retry_started.set()
+            self.assertTrue(provisional_saved.wait(3))
+            return result('kimi')
+        def temporary(*_):
+            self.assertTrue(retry_started.wait(3))
+            return result('serpapi')
+        def saved(status, payload):
+            if status == 'searching' and payload.get('offers'):
+                self.assertIn('Je prépare d’autres résultats', payload['message'])
+                provisional_saved.set()
+        records = self.run_search(kimi, temporary, saved)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(records[-1][0], 'complete')
+        self.assertEqual(records[-1][1]['diagnostics']['active_result_provider'], 'kimi')
+        self.assertEqual(records[-1][1]['diagnostics']['kimi_attempt'], 2)
+        self.assertEqual(len(records[-1][1]['diagnostics']['kimi_attempts']), 1)
+
+    def test_permanent_auth_error_does_not_claim_a_retry_is_running(self):
+        calls = []
+        def kimi(*a, **k):
+            calls.append(1)
+            raise failure('kimi_authentication')
+        records = self.run_search(kimi, lambda *_: result('serpapi'))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(records[-1][0], 'complete')
+        self.assertFalse(records[-1][1]['temporary_results'])
+        self.assertNotIn('Je prépare', records[-1][1]['message'])
+
+    def test_waiting_message_has_requested_english_and_saved_french_text(self):
+        from pilot_price_progress import kimi_waiting_message
+        self.assertEqual(kimi_waiting_message('en'), 'I’m preparing more results—hang in there.')
+        self.assertEqual(kimi_waiting_message('fr'), 'Je prépare d’autres résultats, encore un peu de patience.')
 
     def test_serpapi_publishes_while_kimi_waits_then_is_replaced_not_merged(self):
         provisional_saved = Event()
@@ -99,6 +140,8 @@ class KimiProvisionalTests(unittest.TestCase):
         self.assertEqual(final['offers'][0]['title'], 'serpapi Xtra lessive liquide')
         self.assertEqual(final['diagnostics']['kimi_status'], 'failed')
         self.assertEqual(final['diagnostics']['queries'][0]['error'], 'kimi_timeout')
+        self.assertEqual(final['diagnostics']['kimi_attempt'], 3)
+        self.assertEqual(len(final['diagnostics']['kimi_attempts']), 3)
         self.assertIn('offres disponibles', final['message'])
 
     def test_provisional_failure_does_not_fail_successful_kimi(self):
@@ -133,6 +176,23 @@ class KimiProvisionalTests(unittest.TestCase):
         self.assertEqual(snapshot['status'], 'searching')
         self.assertEqual(snapshot['stage'], '15_seconds')
         self.assertTrue(snapshot['temporary_results'])
+
+    def test_retrying_search_keeps_polling_after_the_old_ten_minute_guard(self):
+        now = datetime.now(timezone.utc)
+        search = SimpleNamespace(id='search', created_at=now-timedelta(seconds=750),
+                                 status='searching', result={**result('serpapi'), 'primary_provider': 'kimi', 'temporary_results': True})
+        snapshot = price_search_snapshot(search, now)
+        self.assertEqual(snapshot['status'], 'searching')
+        self.assertNotEqual(snapshot['stage'], 'final')
+
+    def test_waiting_snapshot_uses_the_current_account_language(self):
+        now = datetime.now(timezone.utc)
+        search = SimpleNamespace(id='search', created_at=now-timedelta(seconds=30),
+                                 status='searching', result={**result('serpapi'), 'primary_provider': 'kimi', 'temporary_results': True})
+        snapshot = price_search_snapshot(search, now, language='en')
+        self.assertIn('I’m preparing more results—hang in there.', snapshot['message'])
+        self.assertIn('Per use', snapshot['message'])
+        self.assertEqual(snapshot['language'], 'en')
 
 
 if __name__ == '__main__':

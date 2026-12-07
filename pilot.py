@@ -20,7 +20,7 @@ from pilot_rewards import ensure_reward_account, sync_reward_account
 from pilot_account_history import USAGE_POINTS, REFILL_POINTS, POINTS_PER_EURO, sync_cashback_history
 from pilot_preferences import preference_scores
 from pilot_price_provider import price_search_routing
-from pilot_price_progress import price_search_snapshot, run_price_search, translate_price_search
+from pilot_price_progress import price_search_snapshot, run_price_search, translate_price_search, kimi_waiting_message
 from database import Base, SessionLocal, engine
 from models import PilotBurstRefillAlert, PilotMessagePreference, PilotOfferPreference, PilotPack, PilotPriceSearch, PilotRefillAlert, PilotRefillEvent, PilotRefillOracle, PilotRefillSurvey, PilotSession, PilotUsageEvent, PilotUsageOracle, PilotUser
 
@@ -561,6 +561,9 @@ def search_prices(
             id=str(uuid4()), user_id=user_id, created_at=now, status="searching",
             result={"reference_brand": query.brand, "country": query.country, "language": language,
                     "primary_provider": selected_provider,
+                    **({"message": kimi_waiting_message(language), "message_source": "fallback",
+                        "temporary_results": True, "search_phase": "waiting_for_kimi"}
+                       if selected_provider == "kimi" else {}),
                     "diagnostics": {"provider": selected_provider, "provider_routing": routing}},
         )
         snapshot = {**price_search_snapshot(search, now, language=language), "language": language}
