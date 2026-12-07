@@ -1,0 +1,116 @@
+"""Keep found SerpApi products visible even when comparison data is incomplete."""
+from decimal import Decimal
+from math import isfinite
+import re
+
+from pilot_amazon import offer_identity
+from pilot_product_evidence import exact_price, wash_evidence
+
+LISTING_POLICY_VERSION = 1
+TRACE_LISTING_REASONS = {None, 'missing_or_invalid_pack_price', 'missing_wash_count',
+                         'ambiguous_wash_count', 'outlet_limit', 'result_limit', 'duplicate',
+                         'missing_currency', 'comparison_currency'}
+
+
+def collect_serpapi_listings(rows, brand, country):
+    from pilot_oracle import (MULTIPACK, matches_brand, brand_words, consumer_offer,
+                              conflicts_with_country, amazon_country_conflict, outlet_homepage)
+
+    listings, seen = [], set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        title = row.get('title')
+        if (not isinstance(title, str) or not matches_brand(row, title, brand_words(brand))
+                or row.get('_out_of_stock') or row.get('_product_mismatch') or row.get('second_hand_condition')
+                or any(MULTIPACK.search(str(row.get(f) or '')) for f in ('title', '_product_title', '_indexed_title'))
+                or re.search(r'\b(?:capsules?|pods|poudre|powder|tablets?)\b', title, re.I)
+                or conflicts_with_country(row, country) or amazon_country_conflict(row, country)):
+            continue
+        consumer = consumer_offer(row)
+        if not consumer:
+            continue
+        retailer, link = consumer
+        homepage = outlet_homepage(retailer, country, (row.get('link'), row.get('product_link')))
+        if not homepage:
+            continue
+        identity = offer_identity(link)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        price = exact_price(row.get('price'))
+        amount = price['extracted_price'] if price else None
+        currency = price['price'].split()[0] if price else None
+        currency = {'EUR': '€', 'GBP': '£', 'USD': 'US$'}.get(currency, currency)
+        counts, evidence_source = wash_evidence(row)
+        washes = next(iter(counts)) if len(counts) == 1 else None
+        per_wash = float(round(Decimal(str(amount))/washes, 4)) if amount and washes else None
+        listings.append({'title': title, 'retailer': retailer, 'url': link, 'outlet_url': homepage,
+                         'listed_price': price['price'] if price else None, 'currency': currency,
+                         'wash_count': washes, 'price_per_wash': per_wash,
+                         'wash_count_source': evidence_source, 'search_provider': 'serpapi',
+                         'price_source': row.get('_price_source', 'shopping_result'),
+                         'comparison_available': per_wash is not None})
+    return listings
+
+
+def with_serpapi_listings(result):
+    """Restore older saved searches from their trace without another provider call."""
+    if 'serpapi_listings' in result:
+        return result
+    trace = result.get('diagnostics') or {}
+    source = trace.get('provisional_search')
+    if source is None and trace.get('provider') == 'serpapi':
+        source = trace
+    if not isinstance(source, dict):
+        return result
+    rows = []
+    for candidate in source.get('candidates', []):
+        if not isinstance(candidate, dict) or candidate.get('reason') not in TRACE_LISTING_REASONS:
+            continue
+        counts = candidate.get('wash_counts') or []
+        count = candidate.get('wash_count')
+        if not counts and isinstance(count, int) and not isinstance(count, bool):
+            counts = [count]
+        rows.append({'source': candidate.get('retailer'), 'title': candidate.get('title'),
+                     'link': candidate.get('url'), 'price': candidate.get('listed_price'),
+                     'snippet': ' '.join(str(n)+' washes' for n in counts if isinstance(n, int) and not isinstance(n, bool)),
+                     '_price_source': candidate.get('price_source', 'stored_serpapi_trace')})
+    listings = collect_serpapi_listings(rows, str(result.get('reference_brand') or ''), result.get('country', ''))
+    return {**result, 'serpapi_listings': listings, 'serpapi_listings_origin': 'stored_trace'}
+
+
+def summary_listings(result):
+    """Recommendations retain their schema; the summary also shows unrankable hits."""
+    result = with_serpapi_listings(result)
+    listings, seen = [], set()
+    # Prefer the validated comparison if it describes the same product URL.
+    for listing in [*result.get('offers', []), *result.get('serpapi_listings', [])]:
+        if not listing.get('outlet_url'):
+            continue
+        identity = offer_identity(listing.get('url'))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        listings.append(listing)
+    def key(item):
+        price = item.get('price_per_wash')
+        known = isinstance(price, (float, int, Decimal)) and not isinstance(price, bool) and isfinite(price)
+        return (not known, item.get('currency') or '', Decimal(str(price)) if known else Decimal(0),
+                str(item.get('retailer') or '').casefold(), str(item.get('title') or ''))
+    return sorted(listings, key=key)
+
+
+def complete_listing_message(result, language):
+    from pilot_oracle import shopping_message_with_urls
+    from pilot_price_messages import final_price_payload
+
+    result = with_serpapi_listings(result)
+    if result.get('listing_policy_version') == LISTING_POLICY_VERSION:
+        return final_price_payload(result, language)
+    listings = summary_listings(result)
+    if listings and result.get('serpapi_listings'):
+        message, _ = shopping_message_with_urls(listings, None, language)
+        result = {**result, 'message': message, 'message_source': 'fallback',
+                  'listing_policy_version': LISTING_POLICY_VERSION, 'summary_result_count': len(listings)}
+    return final_price_payload(result, language)

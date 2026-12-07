@@ -16,6 +16,7 @@ from pilot_kimi_scope import latest_search_seed, focused_search_context, merge_p
 from pilot_price_errors import price_failure_message, price_failure_result
 from pilot_price_budget import PRICE_SEARCH_SECONDS, AgentCallAudit, price_agent_budget
 from pilot_price_messages import final_price_payload
+from pilot_price_listings import summary_listings, with_serpapi_listings, complete_listing_message, LISTING_POLICY_VERSION
 from pilot_oracle import PriceSearch, search_price_offers, summarize_price_offers, price_display_order, shopping_message_with_urls, outlet_homepage, PRICE_ORDER_POLICY_VERSION, PILOT_LANGUAGE_POLICY_VERSION
 
 logger = logging.getLogger(__name__)
@@ -30,8 +31,10 @@ def kimi_waiting_message(language):
 
 def final_price_result(result, language, reason):
     """Finalize already available evidence without another paid agent request."""
+    result = with_serpapi_listings(result)
     offers = [o for o in result.get('offers', []) if o.get('outlet_url')]
-    message, _ = shopping_message_with_urls(offers, None, language)
+    displayed = summary_listings({**result, 'offers': offers})
+    message, _ = shopping_message_with_urls(displayed, None, language)
     trace = {**(result.get('diagnostics') or {}), 'finalized_reason': reason,
              'deadline_seconds': PRICE_SEARCH_SECONDS}
     if reason == 'deadline_150_seconds':
@@ -43,7 +46,8 @@ def final_price_result(result, language, reason):
                'temporary_results': False, 'summary_pending': False, 'search_phase': 'final',
                'language_policy_version': PILOT_LANGUAGE_POLICY_VERSION,
                'price_order_policy_version': PRICE_ORDER_POLICY_VERSION}
-    return ('complete', final_price_payload(payload, language)) if offers else ('failed', payload)
+    payload.update(listing_policy_version=LISTING_POLICY_VERSION, summary_result_count=len(displayed))
+    return ('complete', final_price_payload(payload, language)) if displayed else ('failed', payload)
 
 
 def price_search_snapshot(search: PilotPriceSearch, now: datetime, *, language=None) -> dict:
@@ -68,7 +72,7 @@ def price_search_snapshot(search: PilotPriceSearch, now: datetime, *, language=N
 
     if primary == "kimi" and status in {"searching", "summarizing"} and result.get("temporary_results"):
         selected_language = language or result.get("language", "en")
-        offers = result.get("offers") or []
+        offers = summary_listings(result)
         notice = kimi_waiting_message(selected_language)
         bullets, _ = shopping_message_with_urls(offers, None, selected_language)
         result = {**result, "language": selected_language,
@@ -81,7 +85,7 @@ def price_search_snapshot(search: PilotPriceSearch, now: datetime, *, language=N
         result = {**result, "language": selected_language, "message": price_failure_message(selected_language, code),
                   "message_source": "unavailable"}
     if status == "complete":
-        result = final_price_payload(result, language or result.get("language", "en"))
+        result = complete_listing_message(result, language or result.get("language", "en"))
 
     return {
         "search_id": search.id,
@@ -115,15 +119,17 @@ def _temporary_price_search(query, language, scores):
     resolved = [{**o, 'outlet_url': o.get('outlet_url') or outlet_homepage(
         o['retailer'], query.country, (o.get('url'),))} for o in result['offers']]
     offers = [o for o in sorted(resolved, key=price_display_order) if o.get("outlet_url")]
+    displayed = summary_listings({**result, 'offers': offers})
     trace = {**result.get('diagnostics', {}), 'serpapi_display': {
         'eligible_offer_count': len(result['offers']), 'displayed_offer_count': len(offers),
+        'found_listing_count': len(result.get('serpapi_listings', [])), 'summary_result_count': len(displayed),
         'omitted': [{'retailer': o.get('retailer'), 'url': o.get('url'),
                      'reason': 'official_outlet_url_unresolved'} for o in resolved if not o.get('outlet_url')],
     }}
-    message, _ = shopping_message_with_urls(offers, None, language)
+    message, _ = shopping_message_with_urls(displayed, None, language)
     notice = kimi_waiting_message(language)
     return {**result, "offers": offers, "diagnostics": trace, "language": language,
-            "message": notice + "\n\n" + message if offers else notice,
+            "message": notice + "\n\n" + message if displayed else notice,
             "message_source": "fallback", "language_policy_version": PILOT_LANGUAGE_POLICY_VERSION,
             "price_order_policy_version": PRICE_ORDER_POLICY_VERSION}
 
@@ -227,10 +233,11 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
                 raw = merge_price_results(provisional, raw, query.country, scores)
                 timings["kimi_search_seconds"] = round(monotonic() - started - timings["kimi_search_started_at_seconds"], 3)
                 offers = [o for o in raw.get("offers", []) if o.get("outlet_url")]
-                bullets, _ = shopping_message_with_urls(offers, None, language)
+                displayed = summary_listings(raw)
+                bullets, _ = shopping_message_with_urls(displayed, None, language)
                 notice = ("J’ai trouvé des offres et je prépare votre résumé."
                           if language == "fr" else "I’ve found offers and I’m preparing your summary.")
-                latest = {**raw, "offers": offers, "message": notice + "\n\n" + bullets if offers else notice,
+                latest = {**raw, "offers": offers, "message": notice + "\n\n" + bullets if displayed else notice,
                           "message_source": "fallback", "temporary_results": False, "summary_pending": True,
                           "search_phase": "summarizing_kimi", "language_policy_version": PILOT_LANGUAGE_POLICY_VERSION,
                           "price_order_policy_version": PRICE_ORDER_POLICY_VERSION}
@@ -289,7 +296,7 @@ def run_price_search(search_id: str, query: PriceSearch, language: str, *, provi
 
     if routing is not None:
         result = {**result, "diagnostics": {**result.get("diagnostics", {}), "provider_routing": routing}}
-    if result["offers"]:
+    if result["offers"] or result.get('serpapi_listings'):
         save_progress(search_id, "summarizing", result)
     try:
         result = summarize_price_offers(result, language, query.country)

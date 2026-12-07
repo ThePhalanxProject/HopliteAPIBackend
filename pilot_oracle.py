@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from agent import AgentError, PILOT_LANGUAGE_POLICY_VERSION, call_hoplite_agent
 from pilot_price_messages import final_price_payload
+from pilot_price_listings import collect_serpapi_listings, summary_listings, with_serpapi_listings, LISTING_POLICY_VERSION
 from pilot_product_evidence import SEARCH_TIMEOUT, WASH_COUNT, wash_evidence, official_url, retailer_site_results, fetch_product_details, lookup_indexed_product, provider_results, provider_failure
 from pilot_amazon import AMAZON_MARKETPLACES, DIRECT_AMAZON_DOMAINS, country_location, detergent_query, amazon_domain, amazon_results, amazon_retailer, amazon_country_conflict, offer_identity
 
@@ -725,7 +726,9 @@ def search_price_offers(brand, language, location, country, *, refresh=False, po
     requested_brand = brand_words(brand)
     rows = enrich_product_rows(rows, requested_brand, country, language=language, key=key,
                                refresh=refresh, diagnostics=diagnostics)
-    return select_price_offers(rows, brand, language, country, preferences=preferences, diagnostics=diagnostics)
+    result = select_price_offers(rows, brand, language, country, preferences=preferences, diagnostics=diagnostics)
+    return {**result, 'serpapi_listings': collect_serpapi_listings(rows, brand, country),
+            'serpapi_listings_origin': 'current_search'}
 
 
 def choose_price_offers(offers, country, preferences, diagnostics, *, comparison_currency=None):
@@ -878,8 +881,11 @@ def shopping_message_with_urls(offers, message, language):
         # Product and outlet labels are text; only prices use bold markup.
         name = re.sub(r"[\\`*{}\[\]<>|]", "", name)
         outlet = re.sub(r"[\\`*{}\[\]<>|]", "", " ".join((offer["retailer"] or "").split()))
-        pack_price = re.sub(r"([0-9][0-9.,]*)", r"**\1**", offer["listed_price"])
-        price_per_use = f'{offer["currency"]}**{offer["price_per_wash"]:.4f}**'
+        unavailable = 'indisponible' if language == 'fr' else 'unavailable'
+        pack_price = (re.sub(r"([0-9][0-9.,]*)", r"**\1**", offer['listed_price']) if offer.get('listed_price')
+                      else 'prix indisponible' if language == 'fr' else 'price unavailable')
+        price_per_use = (f'{offer["currency"]}**{offer["price_per_wash"]:.4f}**'
+                         if offer.get('price_per_wash') is not None else unavailable)
         outlet_text = f"**{outlet}** " if outlet else ""
         link_text = offer["outlet_url"]
         bullets.append(
@@ -890,6 +896,7 @@ def shopping_message_with_urls(offers, message, language):
 
 
 def summarize_price_offers(result, language, country):
+    result = with_serpapi_listings(result)
     brand = result["reference_brand"]
     location = country_location(country)
     offers = resolve_outlet_sites(sorted(result["offers"], key=price_display_order), country, language, location)
@@ -903,7 +910,8 @@ def summarize_price_offers(result, language, country):
     result = {**result, "offers": offers, "language": language, "location": location,
               "language_policy_version": PILOT_LANGUAGE_POLICY_VERSION,
               "price_order_policy_version": PRICE_ORDER_POLICY_VERSION}
-    if not offers:
+    displayed = summary_listings(result)
+    if not displayed:
         message = (
             f"Je n’ai trouvé aucune offre {brand} correspondant à votre recherche à {location} ({country.upper()})."
             if language == "fr"
@@ -923,7 +931,7 @@ def summarize_price_offers(result, language, country):
                     "outlet": offer["retailer"],
                     "url": offer["outlet_url"],
                 }
-                for offer in offers
+                for offer in displayed
             ],
             "country": country,
             "location": location,
@@ -932,9 +940,10 @@ def summarize_price_offers(result, language, country):
         },
         None,
     )
-    message, used_kimi_names = shopping_message_with_urls(offers, message, language)
+    message, used_kimi_names = shopping_message_with_urls(displayed, message, language)
     return final_price_payload({
         **result, "message": message,
+        'listing_policy_version': LISTING_POLICY_VERSION, 'summary_result_count': len(displayed),
         "message_source": source if used_kimi_names else "fallback",
     }, language)
 

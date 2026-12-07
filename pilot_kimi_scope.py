@@ -89,10 +89,12 @@ def merge_price_results(provisional, discovered, country, preferences=None):
     comparison = max(currencies, key=currencies.count) if currencies else None
     offers = choose_price_offers(offers, country, preferences, selection, comparison_currency=comparison)
     return {**discovered, 'offers': offers,
+            'serpapi_listings': (provisional or {}).get('serpapi_listings', []),
+            'serpapi_listings_origin': (provisional or {}).get('serpapi_listings_origin', 'current_search'),
             'diagnostics': {**discovered.get('diagnostics', {}), 'combined_selection': selection}}
 
 
 def result_provider(result):
-    sources = {o.get('search_provider') for o in result.get('offers', [])}
+    sources = {o.get('search_provider') for o in [*result.get('offers', []), *result.get('serpapi_listings', [])]}
     sources.discard(None)
     return '+'.join(p for p in ('kimi', 'serpapi') if p in sources) or None

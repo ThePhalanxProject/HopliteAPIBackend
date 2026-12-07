@@ -23,6 +23,7 @@ from pilot_price_provider import price_search_routing
 from pilot_price_budget import PRICE_SEARCH_SECONDS
 from pilot_price_progress import price_search_snapshot, run_price_search, translate_price_search, kimi_waiting_message, final_price_result
 from database import Base, SessionLocal, engine
+from pilot_price_listings import summary_listings
 from models import PilotBurstRefillAlert, PilotMessagePreference, PilotOfferPreference, PilotPack, PilotPriceSearch, PilotRefillAlert, PilotRefillEvent, PilotRefillOracle, PilotRefillSurvey, PilotSession, PilotUsageEvent, PilotUsageOracle, PilotUser
 
 CAPACITY_ML = 1500
@@ -668,7 +669,9 @@ def read_price_search(
         db.commit()
     elif search.status == "complete" and snapshot.get("message") != (search.result or {}).get("message"):
         search.result = {**(search.result or {}), "message": snapshot.get("message"),
-                         "final_message_policy_version": snapshot.get("final_message_policy_version")}
+                         "final_message_policy_version": snapshot.get("final_message_policy_version"),
+                         **{key: snapshot[key] for key in ('serpapi_listings', 'serpapi_listings_origin',
+                             'listing_policy_version', 'summary_result_count') if key in snapshot}}
         db.commit()
     return {**snapshot, "language": language}
 
@@ -702,7 +705,7 @@ def record_offer_preference(
     ))
     if search is None or not search.result:
         raise HTTPException(404, "Price search not found")
-    offer = next((offer for offer in search.result.get("offers", [])
+    offer = next((offer for offer in summary_listings(search.result)
                   if event.offer_url in (offer["url"], offer.get("outlet_url"))), None)
     if offer is None:
         raise HTTPException(404, "Offer not found in this search")
