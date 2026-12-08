@@ -40,14 +40,14 @@ class PriceTraceStorageTests(unittest.TestCase):
 
     def test_synchronous_failed_search_is_saved_with_trace(self):
         with self.fail_providers():
-            response = self.client.post('/pilot/prices', headers=self.headers,
+            response = self.client.post('/pilot/prices?provider=serpapi', headers=self.headers,
                                         json={'brand': 'Dash', 'country': 'fr'})
         self.assertEqual(response.status_code, 502, response.text)
         self.check_saved_failure()
 
     def test_progressive_failed_search_keeps_trace_for_status_polling(self):
         with self.fail_providers():
-            response = self.client.post('/pilot/prices?progressive=true', headers=self.headers,
+            response = self.client.post('/pilot/prices?provider=serpapi&progressive=true', headers=self.headers,
                                         json={'brand': 'Dash', 'country': 'fr'})
         self.assertEqual(response.status_code, 200, response.text)
         self.check_saved_failure()
@@ -58,3 +58,4 @@ class PriceTraceStorageTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+

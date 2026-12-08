@@ -2,10 +2,17 @@
 
 Primio keeps sending its existing brand/country request and using its existing
 price-search status URL. No Flutter change, new API endpoint or database
-migration is required. Existing account routing is unchanged: SMOKE-A is the
-default Kimi test account, `PILOT_KIMI_TEST_PARTICIPANTS` opts in additional codes,
-`off` disables the cohort, and explicit `provider=kimi` / `provider=serpapi`
-requests override it. Other accounts continue through SerpApi as before.
+migration is required. Every existing and newly registered account now defaults
+to the SerpApi-first, Kimi-enriched strategy. No participant opt-in is required;
+stored user records and tokens do not need backfilling. Routing diagnostics
+record `reason: default_all_users`.
+
+Explicit `provider=kimi` / `provider=serpapi` requests still override the default.
+The legacy `PILOT_KIMI_TEST_PARTICIPANTS=off` setting remains a global SerpApi-only
+rollback switch, including for previously enabled SMOKE-A. Any other legacy
+participant-list value, or a missing/blank variable, uses the all-user default.
+Existing saved results are not rerun or relabelled; the new default applies to
+subsequent searches. Kimi failures still retain the current SerpApi findings.
 
 ## Search flow
 

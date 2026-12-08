@@ -63,7 +63,12 @@ identify the major retailers in Primio's country, then appends up to two broad
 findings per outlet without displacing the SerpApi items already displayed.
 Missing prices, wash counts, different formats, multipacks and close brands do
 not discard a Kimi listing. Close brands are labelled; observed prices remain
-indicative. Existing account routing and Primio request/polling contracts remain.
+indicative. This strategy is now the default for every account, including newly
+registered users, with no participant opt-in or Primio request/polling change.
+Routing diagnostics use `reason: default_all_users`. Explicit `provider=serpapi`
+and `provider=kimi` comparisons remain supported. The existing
+`PILOT_KIMI_TEST_PARTICIPANTS=off` setting remains a global rollback switch;
+old comma-separated participant lists no longer restrict the rollout.
 
 See [country-led Kimi discovery](docs/kimi_country_discovery.md) for the bounded
 retailer calls, independent SerpApi/Kimi policies, preserved display slots,

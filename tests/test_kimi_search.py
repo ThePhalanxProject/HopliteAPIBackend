@@ -280,27 +280,31 @@ class KimiAgentClientTests(unittest.TestCase):
 
 
 class KimiRoutingTests(unittest.TestCase):
-    def test_smoke_a_defaults_to_kimi_without_runtime_opt_in(self):
-        for setting in ('', 'SMOKE-B'):
+    def test_all_accounts_default_to_kimi_without_participant_opt_ins(self):
+        for setting in ('', 'SMOKE-B', 'SMOKE-A,SMOKE-B'):
             with patch.dict(os.environ, {'PILOT_KIMI_TEST_PARTICIPANTS': setting}):
-                provider, route = price_search_routing('SMOKE-A')
-                self.assertEqual(provider, 'kimi')
-                self.assertEqual(route['reason'], 'default_test_account')
-                self.assertEqual(price_search_provider('SMOKE-C'), 'serpapi')
+                for code in ('SMOKE-A', 'SMOKE-C', 'TRIAL-10', 'newly-registered-user'):
+                    provider, route = price_search_routing(code)
+                    self.assertEqual(provider, 'kimi')
+                    self.assertEqual(route['reason'], 'default_all_users')
+                    self.assertIsNone(route['requested_provider'])
 
-    def test_runtime_opt_ins_and_explicit_provider_comparisons_remain_supported(self):
+    def test_old_participant_lists_do_not_limit_rollout_and_explicit_provider_comparisons_still_work(self):
         with patch.dict(os.environ, {'PILOT_KIMI_TEST_PARTICIPANTS': 'SMOKE-B'}):
             provider, route = price_search_routing('SMOKE-B')
-            self.assertEqual((provider, route['reason']), ('kimi', 'environment_opt_in'))
+            self.assertEqual((provider, route['reason']), ('kimi', 'default_all_users'))
+            self.assertEqual(price_search_provider('not-on-the-list'), 'kimi')
             provider, route = price_search_routing('SMOKE-A', 'serpapi')
             self.assertEqual((provider, route['reason']), ('serpapi', 'explicit_request'))
             self.assertEqual(route['requested_provider'], 'serpapi')
 
-    def test_off_setting_disables_default_and_configured_cohort(self):
+    def test_existing_off_switch_rolls_back_all_accounts_but_keeps_explicit_comparisons(self):
         with patch.dict(os.environ, {'PILOT_KIMI_TEST_PARTICIPANTS': 'off'}):
             provider, route = price_search_routing('SMOKE-A')
             self.assertEqual((provider, route['reason']), ('serpapi', 'experiment_disabled'))
             self.assertEqual(price_search_provider('SMOKE-B'), 'serpapi')
+            self.assertEqual(price_search_provider('newly-registered-user'), 'serpapi')
+            self.assertEqual(price_search_provider('SMOKE-B', 'kimi'), 'kimi')
 
 
 class KimiApiTests(unittest.TestCase):
@@ -352,30 +356,29 @@ class KimiApiTests(unittest.TestCase):
         _, other = surveys.SurveyTests.account(self)
         self.assertEqual(self.client.get(r.json()['status_url'], headers=other).status_code, 404)
 
-    def test_account_opt_in_routes_unchanged_primio_request_only_for_that_account(self):
+    def test_newly_registered_account_uses_combined_strategy_without_an_opt_in_or_app_change(self):
         with SessionLocal() as db:
             code = db.get(PilotUser, self.user_id).participant_code
-        self.assertEqual(price_search_provider(code), 'serpapi')
+        self.assertEqual(price_search_provider(code), 'kimi')
         with self.stubs(), patch.dict(os.environ, {'PILOT_KIMI_TEST_PARTICIPANTS': code}):
             r = self.client.post('/pilot/prices', headers=self.headers, json={'brand': 'Xtra', 'country': 'fr'})
-            self.assertEqual(price_search_provider('different-user'), 'serpapi')
+            self.assertEqual(price_search_provider('different-user'), 'kimi')
             self.assertEqual(price_search_provider(code, 'serpapi'), 'serpapi')
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()['diagnostics']['provider'], 'kimi')
+        self.assertEqual(r.json()['diagnostics']['provider_routing']['reason'], 'default_all_users')
 
-    def test_smoke_a_ordinary_app_requests_use_kimi_in_both_execution_modes(self):
-        with SessionLocal.begin() as db:
-            db.get(PilotUser, self.user_id).participant_code = 'SMOKE-A'
+    def test_ordinary_registered_accounts_use_kimi_in_both_execution_modes(self):
         for path in ('/pilot/prices', '/pilot/prices?progressive=true'):
             with self.stubs():
                 r = self.client.post(path, headers=self.headers, json={'brand': 'Xtra', 'country': 'fr'})
                 self.assertEqual(r.status_code, 200, r.text)
                 data = r.json()
                 if 'progressive' in path:
-                    self.assertEqual(data['diagnostics']['provider_routing']['reason'], 'default_test_account')
+                    self.assertEqual(data['diagnostics']['provider_routing']['reason'], 'default_all_users')
                     data = self.client.get(data['status_url'], headers=self.headers).json()
                 self.assertEqual(data['diagnostics']['provider'], 'kimi')
-                self.assertEqual(data['diagnostics']['provider_routing']['reason'], 'default_test_account')
+                self.assertEqual(data['diagnostics']['provider_routing']['reason'], 'default_all_users')
                 self.assertEqual([c.args[0]['task'] for c in self.agent.call_args_list],
                                  ['country_retailers', 'retailer_search'])
 
