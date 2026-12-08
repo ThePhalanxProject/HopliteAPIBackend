@@ -76,3 +76,31 @@ billing, not zero consumption. Calls can consume the agent's allowance.
 Share the printed diagnostic results, not credentials. The latest stored
 production result remains a separate record; these probes will not appear in
 `pilot_price_searches`.
+
+## Compact structured search after the first two probes
+
+When the short chat and free-text search succeed, test the backend's offer JSON
+format on just one retailer before changing production discovery:
+
+```bash
+python3 tools/kimi_native_diagnostic.py --test structured-search
+```
+
+This sends exactly one additional Native API call; it does not repeat either
+earlier probe. It asks for one priced single bottle or refill pouch, excludes
+multipacks, accepts indicative live snippet prices, and asks the agent to stop
+after at most two searches. The tool-call bound is a prompt instruction, not a
+server-enforced tool limit. A missing wash count stays null. No unobserved price
+is filled in to force a result.
+
+The requested JSON keys match the production unified-source offer format.
+`offer_json_format`, `web_search_reported` and `returned_offer_count` inspect the
+reply's shape; they do not establish that the agent actually searched or that
+the offer passed the backend's full validation. `production_validation_run`
+remains false, and the complete bounded reply is printed for review. A 200
+with an empty offer array is distinct from a timeout, but is not a priced offer.
+
+A successful free-text probe alone does not prove that the structured request
+will work, that a single bottle has a visible price, or that the larger
+multi-retailer task will finish in time. Keep production unchanged while
+collecting this narrower result.

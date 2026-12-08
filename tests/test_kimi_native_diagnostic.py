@@ -53,6 +53,42 @@ class NativeDiagnosticTests(unittest.TestCase):
         self.assertEqual(result["search_evidence"], "agent_reply_only_not_independently_verified")
         self.assertLess(len(diagnostic.PROMPTS["search"]), 700)
 
+    def test_structured_search_is_one_compact_call_with_single_pack_and_source_requirements(self):
+        reply = {"web_search_performed": True, "retailer_checks": [{"retailer": "Carrefour", "status": "found"}],
+                 "offers": [{"retailer": "Carrefour", "product_title": "X-TRA liquide 1.25 L",
+                             "pack_price": 10.09, "currency": "EUR", "wash_count": None,
+                             "product_url": "https://www.carrefour.fr/p/example",
+                             "source_text": "X-TRA liquide 1.25 L, 10.09 EUR", "variant_match": "same_pack"}]}
+        envelope = {"message": json.dumps(reply), "finish_reason": "stop"}
+        with patch.object(diagnostic, "open_native", return_value=Response(json.dumps(envelope).encode())) as send:
+            result = diagnostic.probe("structured-search", "agent-id", "secret")
+        send.assert_called_once()
+        self.assertTrue(result["offer_json_format"])
+        self.assertTrue(result["web_search_reported"])
+        self.assertEqual(result["returned_offer_count"], 1)
+        self.assertFalse(result["production_validation_run"])
+        prompt = json.loads(send.call_args.args[0].data)["message"]
+        self.assertLess(len(prompt), 1300)
+        for text in ("single bottle", "Skip multipacks", "indicative", "two searches", '"source_text"', '"wash_count":null'):
+            self.assertIn(text, prompt)
+
+    def test_structured_test_records_empty_or_text_only_reply_without_claiming_search_success(self):
+        for reply, valid, count in (("Only a message", False, None),
+                                    ('```json\n{"web_search_performed":false,"offers":[]}\n```', True, 0)):
+            with self.subTest(reply=reply), patch.object(diagnostic, "open_native", return_value=Response(json.dumps({"message": reply}).encode())):
+                result = diagnostic.probe("structured-search", "agent-id", "secret")
+            self.assertEqual(result["offer_json_format"], valid)
+            self.assertEqual(result.get("returned_offer_count"), count)
+            self.assertFalse(result.get("web_search_reported", False))
+            self.assertFalse(result["production_validation_run"])
+
+    def test_selecting_structured_search_does_not_repeat_the_connection_or_plain_search(self):
+        with patch.object(diagnostic, "credentials", return_value=("agent", "token")), \
+             patch.object(diagnostic, "probe", return_value={"http_status": 200, "http_success": True}) as probe, \
+             patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(diagnostic.main(["--test", "structured-search"]), 0)
+        probe.assert_called_once_with("structured-search", "agent", "token")
+
     def test_credentials_match_component_overrides_and_never_require_database(self):
         env = {"HOSTMAN_AGENT_ACCESS_ID": "shared", "HOSTMAN_AGENT_BEARER_TOKEN": "shared-token",
                "HOSTMAN_KIMI_SEARCH_ACCESS_ID": "search"}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run two small Hostman Native API probes without importing the API or database."""
+"""Run small Hostman Native API probes without importing the API or database."""
 import argparse
 from datetime import datetime, timezone
 from getpass import getpass
@@ -29,6 +29,22 @@ PROMPTS = {
         "retry loading or verifying it. Any Xtra liquid variant and pack size is suitable. "
         "Do not look for wash counts or calculate price per use. Stop after the first useful "
         "offer. If no price is visible, say unavailable. Never invent a price or URL."
+    ),
+    "structured-search": (
+        "Use live web search to find ONE priced single bottle or refill pouch of Xtra liquid detergent "
+        "at Carrefour France (carrefour.fr only). Any Xtra liquid variant/size is suitable. "
+        "Skip multipacks/lots, powders/capsules, business-only and ex-VAT offers. "
+        "An observed snippet price is acceptable as indicative; do not retry a blocked page. "
+        "Prefer a priced single pack over an unpriced result. Do at most two searches, then stop. "
+        "Return only JSON with this shape: "
+        '{"web_search_performed":true,"retailer_checks":[{"retailer":"Carrefour","status":"found"}],'
+        '"offers":[{"retailer":"Carrefour","product_title":"observed title",'
+        '"product_url":"official product URL","pack_price":null,"currency":"EUR",'
+        '"wash_count":null,"source_text":"live excerpt containing the observed pack price",'
+        '"variant_match":"same_pack"}]}. '
+        "Replace pack_price with the observed number. Leave wash_count null unless explicitly stated "
+        "for that pack; do no per-use math. Never invent a price, count or URL. If no priced single pack "
+        "is found, return offers:[] and status unavailable. Set web_search_performed true only if actually used."
     ),
 }
 
@@ -136,12 +152,27 @@ def probe(name, access_id, token):
         result["reply_matches_ok"] = (result.get("reply") or "").strip() == "OK"
     else:
         result["search_evidence"] = "agent_reply_only_not_independently_verified"
+    if name == "structured-search":
+        # Inspect the requested format only. Full production evidence, brand,
+        # outlet, multipack and geography validation is deliberately not imported.
+        reply = result.get("reply") or ""
+        fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", reply, re.S | re.I)
+        try:
+            parsed = json.loads(fenced.group(1) if fenced else reply)
+        except ValueError:
+            parsed = None
+        valid = isinstance(parsed, dict) and isinstance(parsed.get("offers"), list) and isinstance(parsed.get("web_search_performed"), bool)
+        result["offer_json_format"] = valid
+        if valid:
+            result["web_search_reported"] = parsed["web_search_performed"]
+            result["returned_offer_count"] = len(parsed["offers"])
+        result["production_validation_run"] = False
     return result
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--test", choices=("connection", "search", "both"), default="both")
+    parser.add_argument("--test", choices=("connection", "search", "structured-search", "both"), default="both")
     parser.add_argument("--no-prompt", action="store_true", help="Require existing environment variables.")
     args = parser.parse_args(argv)
     try:
