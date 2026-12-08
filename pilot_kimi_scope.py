@@ -7,6 +7,21 @@ from models import PilotPriceSearch
 from pilot_amazon import offer_identity
 from pilot_product_evidence import official_url
 
+COUNTRY_DISCOVERY_POLICY = 'country_major_retailers_v1'
+
+
+def country_search_context(country, current_offers=None, previous_search=None):
+    """Kimi identifies local chains; current SerpApi coverage never excludes a chain."""
+    seeds = []
+    for offer in (previous_search or {}).get('offers', []):
+        if isinstance(offer, dict) and isinstance(offer.get('url'), str):
+            seeds.append({'retailer': str(offer.get('retailer') or '')[:100],
+                          'product_url': offer['url'][:2048]})
+    return {'discovery_policy': COUNTRY_DISCOVERY_POLICY, 'country': country,
+            'previous_search': ({'search_id': previous_search['search_id'],
+                                 'created_at': previous_search['created_at'],
+                                 'seed_products': seeds[:32]} if previous_search else None)}
+
 
 def latest_search_seed(db, user_id, search_id, brand, country):
     """Use only this account's latest matching completed search, without its prices."""
@@ -66,6 +81,18 @@ def merge_price_results(provisional, discovered, country, preferences=None):
     """Select across current, validated provider results; never reuse historic prices."""
     from pilot_oracle import choose_price_offers
 
+    if discovered.get('discovery_policy') == COUNTRY_DISCOVERY_POLICY:
+        from pilot_price_listings import summary_listings
+        provisional = provisional or {}
+        # Freeze the SerpApi display before adding Kimi. New Kimi choices may
+        # fill empty outlet slots but cannot displace an existing SerpApi finding.
+        return {**discovered, 'offers': deepcopy(provisional.get('offers', [])),
+                'serpapi_listings': deepcopy(provisional.get('serpapi_listings', [])),
+                'serpapi_listings_origin': provisional.get('serpapi_listings_origin', 'current_search'),
+                'serpapi_preserved_listings': deepcopy(summary_listings(provisional)),
+                'diagnostics': {**discovered.get('diagnostics', {}),
+                                'serpapi_preserved': True}}
+
     offers, seen = [], set()
     selection = {'candidates': []}
     for provider, result in (('serpapi', provisional), ('kimi', discovered)):
@@ -96,7 +123,8 @@ def merge_price_results(provisional, discovered, country, preferences=None):
 
 def result_provider(result):
     from pilot_price_listings import summary_listings
-    sources = {o.get('search_provider') or ('kimi' if o.get('price_source') == 'kimi_web_search_reported' else None)
-               for o in summary_listings(result)}
+    sources = {p for o in summary_listings(result)
+               for p in (o.get('search_providers') or [o.get('search_provider') or
+                         ('kimi' if o.get('price_source') == 'kimi_web_search_reported' else None)])}
     sources.discard(None)
     return '+'.join(p for p in ('kimi', 'serpapi') if p in sources) or None

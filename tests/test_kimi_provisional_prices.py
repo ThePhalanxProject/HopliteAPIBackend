@@ -116,9 +116,10 @@ class KimiProvisionalTests(unittest.TestCase):
         provisional_saved = Event()
         def kimi(*args, **kwargs):
             self.assertTrue(provisional_saved.wait(3), 'Kimi must not block provisional publication')
-            targets = kwargs['search_context']['retailer_targets']
-            self.assertNotIn('Carrefour', [t['retailer'] for t in targets])
-            self.assertNotIn('Amazon', [t['retailer'] for t in targets])
+            context = kwargs['search_context']
+            self.assertEqual(context['discovery_policy'], 'country_major_retailers_v1')
+            self.assertEqual(context['country'], 'fr')
+            self.assertNotIn('retailer_targets', context)  # Identified by Kimi, not a static list.
             return result('kimi')
         def saved(status, payload):
             if status == 'searching' and payload.get('temporary_results'):

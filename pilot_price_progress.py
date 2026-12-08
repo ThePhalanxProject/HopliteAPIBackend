@@ -4,6 +4,7 @@ import logging
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from time import monotonic
+from queue import Empty, SimpleQueue
 
 from sqlalchemy import update
 
@@ -12,7 +13,7 @@ from database import SessionLocal
 from models import PilotPriceSearch
 from pilot_language import account_language
 from pilot_preferences import preference_scores
-from pilot_kimi_scope import latest_search_seed, focused_search_context, merge_price_results, result_provider
+from pilot_kimi_scope import COUNTRY_DISCOVERY_POLICY, latest_search_seed, country_search_context, merge_price_results, result_provider
 from pilot_price_errors import price_failure_message, price_failure_result
 from pilot_price_budget import PRICE_SEARCH_SECONDS, AgentCallAudit, price_agent_budget
 from pilot_price_messages import final_price_payload
@@ -38,7 +39,7 @@ def final_price_result(result, language, reason):
     trace = {**(result.get('diagnostics') or {}), 'finalized_reason': reason,
              'deadline_seconds': PRICE_SEARCH_SECONDS}
     if reason == 'deadline_150_seconds':
-        phase = 'summary' if result.get('summary_pending') or 'kimi' in (trace.get('active_result_provider') or '') else 'search'
+        phase = 'summary' if result.get('summary_pending') else 'search'
         trace.update(deadline_phase=phase, kimi_status='summary_deadline' if phase == 'summary' else 'deadline_exceeded')
     code = next((q.get('error') for q in trace.get('queries', []) if isinstance(q, dict) and q.get('error')), None)
     payload = {**result, 'offers': offers, 'message': message or price_failure_message(language, 'kimi_timeout' if reason == 'deadline_150_seconds' else code),
@@ -139,7 +140,7 @@ def _temporary_price_search(query, language, scores):
 
 
 def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, budget_seconds=PRICE_SEARCH_SECONDS, previous_search=None):
-    """Publish SerpApi first, then let Kimi fill only uncovered major chains."""
+    """Publish unchanged SerpApi first, then append country-led broad Kimi discoveries."""
     started = monotonic()
     deadline = started + max(0, budget_seconds)
     audit = AgentCallAudit()
@@ -148,6 +149,7 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
     errors = {}
     timings = {}
     context = None
+    partials = SimpleQueue()
     latest = {"reference_brand": query.brand, "country": query.country, "language": language,
               "primary_provider": "kimi", "offers": [], "message": kimi_waiting_message(language),
               "message_source": "fallback", "temporary_results": True, "search_phase": "waiting_for_kimi"}
@@ -157,7 +159,8 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
         with price_agent_budget(deadline, "search", audit):
             return search_price_offers(query.brand, language, query.city, query.country,
                                        refresh=query.refresh, postal_code=query.postal_code,
-                                       preferences=scores, provider="kimi", search_context=context)
+                                       preferences=scores, provider="kimi", search_context=context,
+                                       on_partial=partials.put)
 
     def summarize(raw):
         with price_agent_budget(deadline, "summary", audit):
@@ -193,6 +196,19 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
         status, payload = final_price_result(payload, language, reason)
         save_progress(search_id, status, payload)
 
+    def publish_partials():
+        nonlocal discovered, latest
+        while True:
+            try:
+                raw = partials.get_nowait()
+            except Empty:
+                break
+            discovered = raw
+            combined = merge_price_results(provisional, raw, query.country, scores)
+            latest = {**combined, 'temporary_results': True, 'summary_pending': False,
+                      'search_phase': 'searching_retailers'}
+            save_progress(search_id, 'searching', stamped(latest, result_provider(latest), 'searching'))
+
     futures = {}
     try:
         if budget_seconds <= 0:
@@ -200,11 +216,13 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
             return
         futures = {pool.submit(_temporary_price_search, query, language, scores): "serpapi"}
         while futures:
+            publish_partials()
             remaining = deadline - monotonic()
             if remaining <= 0:
                 finalize("deadline_150_seconds")
                 return
             completed, _ = wait(futures, timeout=min(5, remaining), return_when=FIRST_COMPLETED)
+            publish_partials()
             if not completed:
                 current = "summarizing" if discovered is not None else "searching"
                 save_progress(search_id, current, stamped(latest,
@@ -228,7 +246,7 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
                     finalize("kimi_search_unavailable")
                     return
                 if provider == "serpapi":
-                    context = focused_search_context(query.country, previous_search=previous_search)
+                    context = country_search_context(query.country, previous_search=previous_search)
                     timings["kimi_search_started_at_seconds"] = round(monotonic() - started, 3)
                     futures[pool.submit(discover, context)] = "kimi"
                 continue
@@ -236,6 +254,17 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
                 discovered = raw
                 raw = merge_price_results(provisional, raw, query.country, scores)
                 timings["kimi_search_seconds"] = round(monotonic() - started - timings["kimi_search_started_at_seconds"], 3)
+                if raw.get('discovery_policy') == COUNTRY_DISCOVERY_POLICY:
+                    # Product titles/quotes already came from Kimi's live lookups.
+                    # Format them directly so a second model cannot omit or
+                    # rename findings, and do not spend another summary call.
+                    partial = any(q.get('status') in ('failed', 'deadline_exceeded')
+                                  for q in (raw.get('diagnostics') or {}).get('queries', []))
+                    latest = {**raw, 'summary_mode': 'returned_search_findings'}
+                    payload = stamped(latest, result_provider(latest), 'partial' if partial else 'complete')
+                    status, payload = final_price_result(payload, language, 'country_lookup_complete')
+                    save_progress(search_id, status, payload)
+                    return
                 offers = [o for o in raw.get("offers", []) if o.get("outlet_url")]
                 displayed = summary_listings(raw)
                 bullets, _ = shopping_message_with_urls(displayed, None, language)
@@ -254,7 +283,9 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
                 continue
             if provider == "kimi_summary":
                 timings["kimi_summary_seconds"] = round(monotonic() - started - timings["kimi_summary_started_at_seconds"], 3)
-                final = stamped(raw, result_provider(raw), "complete")
+                partial = any(q.get('status') in ('failed', 'deadline_exceeded')
+                              for q in (raw.get('diagnostics') or {}).get('queries', []))
+                final = stamped(raw, result_provider(raw), "partial" if partial else "complete")
                 save_progress(search_id, "complete", {**final, "temporary_results": False,
                     "summary_pending": False, "search_phase": "complete"})
                 return
@@ -263,7 +294,7 @@ def _run_kimi_with_provisional(search_id, query, language, scores, routing, *, b
             if errors.get("kimi") is not None:
                 finalize("kimi_search_unavailable")
                 return
-            context = focused_search_context(query.country, raw.get("offers", []), previous_search)
+            context = country_search_context(query.country, raw.get("offers", []), previous_search)
             save_progress(search_id, "searching", stamped(latest, "serpapi", "searching"))
             timings["kimi_search_started_at_seconds"] = round(monotonic() - started, 3)
             futures[pool.submit(discover, context)] = "kimi"

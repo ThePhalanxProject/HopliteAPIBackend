@@ -708,8 +708,12 @@ def price_display_order(offer):
             (offer.get("retailer") or "").casefold(), offer.get("title") or "")
 
 
-def search_price_offers(brand, language, location, country, *, refresh=False, postal_code=None, preferences=None, provider="serpapi", search_context=None):
+def search_price_offers(brand, language, location, country, *, refresh=False, postal_code=None, preferences=None, provider="serpapi", search_context=None, on_partial=None):
     if provider == "kimi":
+        if (search_context or {}).get('discovery_policy') == 'country_major_retailers_v1':
+            from pilot_kimi_country import country_price_search
+            return country_price_search(brand, language, country, search_context=search_context,
+                                        preferences=preferences, on_partial=on_partial)
         from pilot_kimi_search import kimi_product_rows
         rows, diagnostics = kimi_product_rows(brand, language, country, preferences=preferences, search_context=search_context)
         result = select_price_offers(rows, brand, language, country, preferences=preferences, diagnostics=diagnostics)
@@ -885,10 +889,13 @@ def shopping_message_with_urls(offers, message, language):
     per_use = "Par utilisation" if language == "fr" else "Per use"
     bullets = []
     for index, offer in enumerate(offers):
-        name = lines[index][2:].split(" | ")[0] if valid_names else offer["title"]
+        name = (offer['title'] if offer.get('discovery_policy') == 'country_major_retailers_v1'
+                else lines[index][2:].split(" | ")[0] if valid_names else offer["title"])
         name = " ".join(name.split())[:200]
         # Product and outlet labels are text; only prices use bold markup.
         name = re.sub(r"[\\`*{}\[\]<>|]", "", name)
+        if offer.get('brand_match') == 'closest':
+            name += ' (marque alternative)' if language == 'fr' else ' (alternative brand)'
         outlet = re.sub(r"[\\`*{}\[\]<>|]", "", " ".join((offer["retailer"] or "").split()))
         unavailable = 'indisponible' if language == 'fr' else 'unavailable'
         pack_price = (re.sub(r"([0-9][0-9.,]*)", r"**\1**", offer['listed_price']) if offer.get('listed_price')

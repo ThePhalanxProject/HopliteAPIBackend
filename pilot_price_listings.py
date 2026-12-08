@@ -68,6 +68,71 @@ def collect_serpapi_listings(rows, brand, country):
     return collect_search_listings(rows, brand, country, provider='serpapi')
 
 
+def listing_identity(listing):
+    identity = offer_identity(listing.get('url'))
+    if listing.get('url_kind') == 'outlet_homepage':
+        # Two products with only the same outlet homepage remain two findings.
+        identity += ':' + ' '.join(str(listing.get('title') or '').casefold().split())
+    return identity
+
+
+def _country_summary_listings(result):
+    """Reserve every SerpApi display slot; broad Kimi hits fill remaining slots."""
+    from pilot_oracle import offer_outlet_key
+    preserved = result.get('serpapi_preserved_listings')
+    if preserved is None:
+        preserved = summary_listings({**result, 'discovery_policy': None, 'kimi_listings': []})
+    selected, by_identity, counts = [], {}, {}
+    for original in preserved:
+        listing = {**original, 'search_provider': original.get('search_provider') or 'serpapi'}
+        identity = listing_identity(listing)
+        if identity in by_identity:
+            continue
+        by_identity[identity] = listing
+        selected.append(listing)
+        outlet = offer_outlet_key(listing, result.get('country', ''))
+        counts[outlet] = counts.get(outlet, 0) + 1
+    for original in sorted(result.get('kimi_listings', []), key=lambda o: o.get('listed_price') is None):
+        if not original.get('outlet_url'):
+            continue
+        listing = dict(original)
+        identity = listing_identity(listing)
+        previous = by_identity.get(identity)
+        if previous is not None:
+            if previous.get('listed_price') is None and listing.get('listed_price') is not None:
+                previous.update(listed_price=listing['listed_price'], currency=listing.get('currency'),
+                                price_source='kimi_web_search_reported', price_status='indicative')
+                if previous.get('wash_count') is None:
+                    previous['wash_count'] = listing.get('wash_count')
+                # Compute from the retained pack/count together, never graft a
+                # Kimi per-use price onto a different existing SerpApi price.
+                count, pack = previous.get('wash_count'), exact_price(previous['listed_price'])
+                if previous.get('price_per_wash') is None and pack and isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                    previous['price_per_wash'] = float(round(Decimal(str(pack['extracted_price'])) / count, 4))
+                previous['search_providers'] = ['serpapi', 'kimi']
+            continue
+        outlet = offer_outlet_key(listing, result.get('country', ''))
+        limit = 1 if outlet == 'amazon' else 2
+        if counts.get(outlet, 0) >= limit:
+            continue
+        counts[outlet] = counts.get(outlet, 0) + 1
+        by_identity[identity] = listing
+        selected.append(listing)
+    # Keep the existing priced-first/per-use ordering. Formats and missing
+    # prices do not exclude Kimi findings from this separate display path.
+    return sorted(selected, key=_listing_sort_key)
+
+
+def _listing_sort_key(item):
+    price = item.get('price_per_wash')
+    known = isinstance(price, (float, int, Decimal)) and not isinstance(price, bool) and isfinite(price)
+    pack = exact_price(item.get('listed_price'))
+    tier = 0 if known and pack else 1 if pack else 2
+    value = Decimal(str(price)) if tier == 0 else Decimal(str(pack['extracted_price'])) if pack else Decimal(0)
+    return (tier, item.get('currency') or '', value,
+            str(item.get('retailer') or '').casefold(), str(item.get('title') or ''))
+
+
 def with_serpapi_listings(result):
     """Restore older saved searches from their trace without another provider call."""
     if 'serpapi_listings' in result:
@@ -98,6 +163,8 @@ def summary_listings(result):
     """Recommendations retain their schema; the summary also shows unrankable hits."""
     from pilot_oracle import MULTIPACK, offer_outlet_key
     result = with_serpapi_listings(result)
+    if result.get('discovery_policy') == 'country_major_retailers_v1':
+        return _country_summary_listings(result)
     listings, seen = [], set()
     # Prefer the validated comparison if it describes the same product URL.
     for listing in [*result.get('offers', []), *result.get('serpapi_listings', []), *result.get('kimi_listings', [])]:
@@ -116,16 +183,8 @@ def summary_listings(result):
             continue
         seen.add(identity)
         listings.append(listing)
-    def key(item):
-        price = item.get('price_per_wash')
-        known = isinstance(price, (float, int, Decimal)) and not isinstance(price, bool) and isfinite(price)
-        pack = exact_price(item.get('listed_price'))
-        tier = 0 if known and pack else 1 if pack else 2
-        value = Decimal(str(price)) if tier == 0 else Decimal(str(pack['extracted_price'])) if pack else Decimal(0)
-        return (tier, item.get('currency') or '', value,
-                str(item.get('retailer') or '').casefold(), str(item.get('title') or ''))
     displayed, counts = [], {}
-    for listing in sorted(listings, key=key):
+    for listing in sorted(listings, key=_listing_sort_key):
         outlet = offer_outlet_key(listing, result.get('country', ''))
         limit = 1 if outlet == 'amazon' else 2
         if counts.get(outlet, 0) >= limit:

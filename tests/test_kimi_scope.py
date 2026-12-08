@@ -153,18 +153,23 @@ class KimiSeedAccountTests(unittest.TestCase):
         current = self.add_search(status='searching', offers=[])
         temporary = result('serpapi')
         temporary['offers'] = [normalized('Monoprix', 'https://courses.monoprix.fr/products/xtra')]
+        def country_agent(payload):
+            if payload['task'] == 'country_retailers':
+                return {'retailers': [{'retailer': 'Carrefour', 'website': 'https://www.carrefour.fr/'}]}
+            return discovery()
         with patch('pilot_price_progress._temporary_price_search', return_value=temporary), \
-             patch('pilot_kimi_search.call_kimi_search_agent', return_value=discovery()) as agent, \
+             patch('pilot_kimi_country.call_kimi_country_agent', side_effect=country_agent) as agent, \
              patch('pilot_price_progress.summarize_price_offers', side_effect=lambda r, *_: {**r, 'message': 'Final'}):
             run_price_search(current, PriceSearch(brand='Xtra', country='fr'), 'fr', provider='kimi')
         payload = agent.call_args.args[0]
-        self.assertEqual(payload['previous_search']['search_id'], prior)
-        self.assertEqual(payload['previous_search']['seed_products'][0]['product_url'], CARREFOUR.replace('lessive-liquide-total-4en1-x-tra-3178041363488', 'xtra'))
-        self.assertNotIn('Monoprix', [t['retailer'] for t in payload['retailer_targets']])
+        self.assertEqual(payload['task'], 'retailer_search')
+        self.assertEqual(payload['seed_urls'], [CARREFOUR.replace('lessive-liquide-total-4en1-x-tra-3178041363488', 'xtra')])
+        self.assertNotIn('999.00', str(payload))
         with SessionLocal() as db:
             data = db.get(PilotPriceSearch, current)
             self.assertEqual(data.status, 'complete')
-            self.assertEqual({o['retailer'] for o in data.result['offers']}, {'Carrefour', 'Monoprix'})
+            from pilot_price_listings import summary_listings
+            self.assertEqual({o['retailer'] for o in summary_listings(data.result)}, {'Carrefour', 'Monoprix'})
             self.assertEqual(data.result['diagnostics']['active_result_provider'], 'kimi+serpapi')
 
 

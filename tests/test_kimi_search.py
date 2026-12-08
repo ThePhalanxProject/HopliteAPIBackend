@@ -313,7 +313,11 @@ class KimiApiTests(unittest.TestCase):
     def stubs(self, response=None):
         stack = ExitStack()
         stack.enter_context(patch.dict(os.environ, {'PILOT_KIMI_TEST_PARTICIPANTS': ''}))
-        self.agent = stack.enter_context(patch('pilot_kimi_search.call_kimi_search_agent', return_value=response if response is not None else discovery()))
+        def country_agent(payload):
+            if payload['task'] == 'country_retailers':
+                return {'retailers': [{'retailer': 'Carrefour', 'website': 'https://www.carrefour.fr/'}]}
+            return response if response is not None else discovery()
+        self.agent = stack.enter_context(patch('pilot_kimi_country.call_kimi_country_agent', side_effect=country_agent))
         stack.enter_context(patch('pilot_price_progress._temporary_price_search', side_effect=HTTPException(503, 'test provisional unavailable')))
         stack.enter_context(patch('pilot_oracle.oracle_copy', return_value=(
             '- Lessive liquide XTRA | Pack | Utilisation | URL', 'kimi')))
@@ -372,7 +376,8 @@ class KimiApiTests(unittest.TestCase):
                     data = self.client.get(data['status_url'], headers=self.headers).json()
                 self.assertEqual(data['diagnostics']['provider'], 'kimi')
                 self.assertEqual(data['diagnostics']['provider_routing']['reason'], 'default_test_account')
-                self.agent.assert_called_once()
+                self.assertEqual([c.args[0]['task'] for c in self.agent.call_args_list],
+                                 ['country_retailers', 'retailer_search'])
 
     def test_existing_select_event_is_reused_and_preferences_are_separate_per_user(self):
         with self.stubs():
@@ -406,7 +411,8 @@ class KimiApiTests(unittest.TestCase):
             with SessionLocal() as db:
                 saved = db.query(PilotPriceSearch).filter_by(user_id=self.user_id).order_by(PilotPriceSearch.created_at.desc()).first()
                 self.assertEqual(saved.status, 'failed')
-                self.assertEqual(saved.result['diagnostics']['queries'][0]['error'], 'live_search_not_reported')
+                self.assertIn('live_search_not_reported',
+                              [q.get('error') for q in saved.result['diagnostics']['queries']])
                 self.assertEqual(saved.result['diagnostics']['provider_routing']['reason'], 'explicit_request')
 
     def test_timeout_keeps_a_specific_trace_and_current_language_failure_message(self):

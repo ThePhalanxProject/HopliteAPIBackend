@@ -81,3 +81,8 @@ def start_agent_call(prompt):
 def finish_agent_call(handle, response, data):
     if handle is not None:
         handle[0].finish(handle[1], response, data)
+
+
+def current_price_agent_budget():
+    """Share the enclosing deadline and audit with bounded retailer workers."""
+    return _context.get()
